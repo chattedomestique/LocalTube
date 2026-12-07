@@ -1,18 +1,92 @@
 {
   "v": 3,
-  "createdOnFiles": { "v": 1, "at": "2026-11-24T00:45:00Z" },
-  "title": "LocalTube — Proposed GUI Mockups",
-  "launch": { "view": "canvas" },
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-11-24T00:45:00Z"
+  },
+  "title": "LocalTube \u2014 Proposed GUI Mockups",
+  "launch": {
+    "view": "canvas"
+  },
   "pages": [],
   "boards": {
-    "Main.dc.html":        { "x": 0,    "y": 0,    "w": 1200, "h": 675, "title": "Who's watching?" },
-    "Library.dc.html":     { "x": 1280, "y": 0,    "w": 1200, "h": 675, "title": "Library" },
-    "Channel.dc.html":     { "x": 2560, "y": 0,    "w": 1200, "h": 675, "title": "Channel" },
-    "Player.dc.html":      { "x": 0,    "y": 1095, "w": 1200, "h": 675, "title": "Player controls on a bright frame" },
-    "PlayerError.dc.html": { "x": 1280, "y": 1095, "w": 1200, "h": 675, "title": "Video can't play" },
-    "Setup.dc.html":       { "x": 0,    "y": 2190, "w": 1200, "h": 675, "title": "First run: get downloads ready" },
-    "AddChannel.dc.html":  { "x": 1280, "y": 2190, "w": 1200, "h": 675, "title": "Add a channel" },
-    "Editing.dc.html":     { "x": 2560, "y": 2190, "w": 1200, "h": 675, "title": "Editing: idle prompt and undo" }
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Who's watching?"
+    },
+    "Library.dc.html": {
+      "x": 1280,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Library"
+    },
+    "Channel.dc.html": {
+      "x": 2560,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Channel"
+    },
+    "Player.dc.html": {
+      "x": 0,
+      "y": 1095,
+      "w": 1200,
+      "h": 675,
+      "title": "Player controls on a bright frame"
+    },
+    "PlayerError.dc.html": {
+      "x": 1280,
+      "y": 1095,
+      "w": 1200,
+      "h": 675,
+      "title": "Video can't play"
+    },
+    "Setup.dc.html": {
+      "x": 0,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "First run: get downloads ready"
+    },
+    "AddChannel.dc.html": {
+      "x": 1280,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "Add a channel"
+    },
+    "Editing.dc.html": {
+      "x": 2560,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "Editing: idle prompt and undo"
+    },
+    "LibraryA.dc.html": {
+      "x": 0,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "A: Sticker book"
+    },
+    "LibraryB.dc.html": {
+      "x": 1280,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "B: Tape shelf"
+    },
+    "LibraryC.dc.html": {
+      "x": 2560,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "C: Cubby wall"
+    }
   },
   "order": [
     "Main.dc.html",
@@ -22,13 +96,68 @@
     "PlayerError.dc.html",
     "Setup.dc.html",
     "AddChannel.dc.html",
-    "Editing.dc.html"
+    "Editing.dc.html",
+    "LibraryA.dc.html",
+    "LibraryB.dc.html",
+    "LibraryC.dc.html"
   ],
   "notes": {
-    "t1": { "x": 0, "y": -300, "text": "Viewer: the couch experience", "kind": "title1", "maxW": 3760 },
-    "s1": { "x": 0, "y": -170, "w": 760, "size": "m", "text": "Each TV screen is drawn at 1200 x 675 px with the proposed 1x type tokens. That is exactly what a 1920 x 1080 TV shows at pageZoom 1.6, so body text here is 29 px on the TV." },
-    "t2": { "x": 0, "y": 795, "text": "Playback: readable on bright video, and a failure that never strands a child", "kind": "title1", "maxW": 2480 },
-    "t3": { "x": 0, "y": 1890, "text": "Grown-ups: first run, adding a channel, safe editing", "kind": "title1", "maxW": 3760 }
+    "t1": {
+      "x": 0,
+      "y": -300,
+      "text": "Viewer: the couch experience",
+      "kind": "title1",
+      "maxW": 3760
+    },
+    "s1": {
+      "x": 0,
+      "y": -170,
+      "w": 760,
+      "size": "m",
+      "text": "Each TV screen is drawn at 1200 x 675 px with the proposed 1x type tokens. That is exactly what a 1920 x 1080 TV shows at pageZoom 1.6, so body text here is 29 px on the TV."
+    },
+    "t2": {
+      "x": 0,
+      "y": 795,
+      "text": "Playback: readable on bright video, and a failure that never strands a child",
+      "kind": "title1",
+      "maxW": 2480
+    },
+    "t3": {
+      "x": 0,
+      "y": 1890,
+      "text": "Grown-ups: first run, adding a channel, safe editing",
+      "kind": "title1",
+      "maxW": 3760
+    },
+    "t4": {
+      "x": 0,
+      "y": 2985,
+      "text": "Pick a look: three art directions for the same Library screen",
+      "kind": "title1",
+      "maxW": 3760
+    },
+    "nA": {
+      "x": 0,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "A, Sticker book. Dark chalkboard-green wall, thick ink outlines, hard offset shadows, rotated stickers with name tags that hang off the edge. Bagel Fat One headings. Warmest and most toy-like; focus is a chalk ring plus a 4% lift."
+    },
+    "nB": {
+      "x": 1280,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "B, Tape shelf. Light wall, matte black deck, handwritten paper labels, a green LCD readout for 'now playing' and a physical red key. The shelf is the layout: channels are tapes you pick up. Gochi Hand and Share Tech Mono; quietest colour, most distinctive metaphor."
+    },
+    "nC": {
+      "x": 2560,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "C, Cubby wall. Mustard wall, thick ink dividers, flat unoutlined shapes, mixed-size cubbies. 62 px Gabarito Black against 16 px body; headings live inside cubbies. Boldest and the clearest hierarchy; focus is a white ring (no scale, the wall is packed)."
+    }
   },
   "designSystems": []
 }

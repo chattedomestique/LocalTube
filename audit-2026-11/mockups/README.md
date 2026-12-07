@@ -29,3 +29,15 @@ Needs Playwright. Measures every control, 28 px badge and `data-avatar` element 
 than 10 (a container around a control = inner radius + inset), a badge radius other than 10, and avatars that are not
 concentric with their parent (small avatars 6 px; 96 px+ tiles must be 28% squircles, standalone). Exit code 1 on any
 problem.
+
+## Art-direction exploration (Library screen, three looks)
+
+The sizing rules in `DESIGN.md` (height ruler, 10 px control radius, concentric nesting) are unchanged. These three boards only change the *skin*, using drawn illustration scenes instead of gradients:
+
+| Board | Direction | Fonts | Focus cue |
+|---|---|---|---|
+| `LibraryA.dc.html` | Sticker book: dark chalk-green wall, ink outlines, hard offset shadows, rotated stickers | Bagel Fat One, Atkinson Hyperlegible Next | chalk ring + 4% lift |
+| `LibraryB.dc.html` | Tape shelf: light wall, black deck, paper labels, LCD readout, physical red key | Gochi Hand, Share Tech Mono, Atkinson Hyperlegible Next | double ring + lifted tape |
+| `LibraryC.dc.html` | Cubby wall: mustard wall, ink dividers, flat shapes, mixed-size cubbies, 62 px display type | Gabarito, Lexend | white ring, no scale |
+
+All three share one set of seven SVG scene symbols (`s-bus`, `s-train`, `s-rainbow`, `s-sun`, `s-tree`, `s-notes`, `s-planet`) recoloured through CSS variables. `previews/` holds flat PNG renders. These boards have not been run through `lint.cjs`; run it once a direction is chosen and applied to all screens.

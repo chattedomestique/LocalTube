@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Library, tape shelf</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Gochi+Hand&amp;family=Share+Tech+Mono&amp;family=Atkinson+Hyperlegible+Next:wght@400;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="--wall:#CBD5D8;--ink:#1B1D1C;--shell:#242726;--shell2:#3A3E3C;--label:#F7F6F1;--graphite:#2B2E2C;--red:#E5472F;--paper:#FFFFFF;--c1:#E5472F;--c2:#F4B928;--c3:#4D8FE8;--c4:#47B26F;--c5:#F08BB0;--bg1:#BFE3F2;--bg2:#CFE8C3;--bg3:#F7D2DC;--bg4:#8FC6EA;--bg5:#F6E29A;--bg6:#F2A9BE;--bg7:#1F2E4A;--sun:#F4B928;--hill:#7CC275;--hill2:#5DA55B;--road:#4A5350;--trunk:#8A5A3C;--sw:0;width:1200px;height:675px;box-sizing:border-box;position:relative;overflow:hidden;background:var(--wall);color:var(--ink);font-family:'Atkinson Hyperlegible Next',system-ui,sans-serif">
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="s-bus" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg1)"/>
+        <circle cx="134" cy="20" r="10" style="fill:var(--sun);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M0 64C28 50 54 52 80 61S132 66 160 55V90H0Z" style="fill:var(--hill)"/>
+        <rect y="70" width="160" height="20" style="fill:var(--road)"/>
+        <path d="M8 81h20M46 81h20M84 81h20M122 81h20" style="fill:none;stroke:var(--paper);stroke-width:2.4;stroke-linecap:round"/>
+        <rect x="24" y="33" width="98" height="38" rx="9" style="fill:var(--c2);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <g style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)">
+          <rect x="32" y="40" width="16" height="14" rx="3"/><rect x="53" y="40" width="16" height="14" rx="3"/><rect x="74" y="40" width="16" height="14" rx="3"/><rect x="97" y="40" width="17" height="20" rx="3"/>
+        </g>
+        <rect x="24" y="60" width="98" height="4" style="fill:var(--ink)"/>
+        <circle cx="46" cy="71" r="9" style="fill:var(--ink)"/><circle cx="46" cy="71" r="3.6" style="fill:var(--paper)"/>
+        <circle cx="100" cy="71" r="9" style="fill:var(--ink)"/><circle cx="100" cy="71" r="3.6" style="fill:var(--paper)"/>
+      </symbol>
+      <symbol id="s-train" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg2)"/>
+        <path d="M0 66C30 52 60 56 90 64S140 66 160 60V90H0Z" style="fill:var(--hill)"/>
+        <rect y="78" width="160" height="4" style="fill:var(--ink)"/>
+        <path d="M10 86h10M34 86h10M58 86h10M82 86h10M106 86h10M130 86h10" style="fill:none;stroke:var(--ink);stroke-width:3;stroke-linecap:round"/>
+        <g style="fill:var(--paper)"><circle cx="100" cy="17" r="6"/><circle cx="87" cy="11" r="8"/><circle cx="71" cy="8" r="6"/></g>
+        <rect x="104" y="24" width="12" height="17" rx="2" style="fill:var(--ink)"/>
+        <rect x="101" y="21" width="18" height="6" rx="3" style="fill:var(--ink)"/>
+        <rect x="44" y="40" width="96" height="32" rx="7" style="fill:var(--c1);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <rect x="38" y="30" width="34" height="42" rx="6" style="fill:var(--c3);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <rect x="45" y="37" width="20" height="14" rx="3" style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <circle cx="88" cy="40" r="8" style="fill:var(--c2);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M140 72l14 6h-14Z" style="fill:var(--ink)"/>
+        <circle cx="52" cy="74" r="8" style="fill:var(--ink)"/><circle cx="52" cy="74" r="3" style="fill:var(--paper)"/>
+        <circle cx="78" cy="74" r="8" style="fill:var(--ink)"/><circle cx="78" cy="74" r="3" style="fill:var(--paper)"/>
+        <circle cx="104" cy="74" r="8" style="fill:var(--ink)"/><circle cx="104" cy="74" r="3" style="fill:var(--paper)"/>
+        <circle cx="128" cy="74" r="8" style="fill:var(--ink)"/><circle cx="128" cy="74" r="3" style="fill:var(--paper)"/>
+      </symbol>
+      <symbol id="s-rainbow" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg3)"/>
+        <path d="M32.5 76A47.5 47.5 0 0 1 127.5 76" style="fill:none;stroke:var(--ink);stroke-width:calc(var(--sw)*4 + 28)"/>
+        <g style="fill:none;stroke-width:7">
+          <path d="M22 76A58 58 0 0 1 138 76" style="stroke:var(--c1)"/>
+          <path d="M29 76A51 51 0 0 1 131 76" style="stroke:var(--c2)"/>
+          <path d="M36 76A44 44 0 0 1 124 76" style="stroke:var(--c4)"/>
+          <path d="M43 76A37 37 0 0 1 117 76" style="stroke:var(--c3)"/>
+        </g>
+        <path d="M0 76Q40 68 80 74T160 72V90H0Z" style="fill:var(--hill)"/>
+        <path d="M3 14a6 6 0 0 1 1-12 9 9 0 0 1 17-1 7 7 0 0 1 8 13Z" transform="translate(4 62) scale(1.3)" style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M3 14a6 6 0 0 1 1-12 9 9 0 0 1 17-1 7 7 0 0 1 8 13Z" transform="translate(120 64) scale(1.3)" style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)"/>
+      </symbol>
+      <symbol id="s-sun" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg4)"/>
+        <path d="M62 38h7M56.7 50.7l5 5M44 56v7M31.3 50.7l-5 5M26 38h-7M31.3 25.3l-5-5M44 20v-7M56.7 25.3l5-5" style="fill:none;stroke:var(--sun);stroke-width:4;stroke-linecap:round"/>
+        <circle cx="44" cy="38" r="12" style="fill:var(--sun);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M0 72C34 62 70 64 100 70S146 70 160 66V90H0Z" style="fill:var(--hill2)"/>
+        <path d="M3 14a6 6 0 0 1 1-12 9 9 0 0 1 17-1 7 7 0 0 1 8 13Z" transform="translate(96 22) scale(1.5)" style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M112 54l5 4 5-4M128 46l4 3 4-3" style="fill:none;stroke:var(--ink);stroke-width:2;stroke-linecap:round;stroke-linejoin:round"/>
+      </symbol>
+      <symbol id="s-tree" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg5)"/>
+        <circle cx="132" cy="18" r="9" style="fill:var(--c1);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <path d="M0 64L34 30 56 52 78 24 116 64Z" style="fill:var(--hill2);stroke:var(--ink);stroke-width:var(--sw);stroke-linejoin:round"/>
+        <path d="M28 36l6-6 6 6Z M72 30l6-6 6 6Z" style="fill:var(--paper)"/>
+        <rect y="62" width="160" height="28" style="fill:var(--hill)"/>
+        <rect x="116" y="46" width="9" height="26" rx="2" style="fill:var(--trunk);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <circle cx="120.5" cy="38" r="17" style="fill:var(--c4);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <g style="fill:var(--c1)"><circle cx="114" cy="40" r="2.8"/><circle cx="127" cy="33" r="2.8"/><circle cx="122" cy="46" r="2.8"/></g>
+        <circle cx="30" cy="76" r="5" style="fill:var(--c5);stroke:var(--ink);stroke-width:var(--sw)"/><circle cx="52" cy="80" r="4" style="fill:var(--c2);stroke:var(--ink);stroke-width:var(--sw)"/>
+      </symbol>
+      <symbol id="s-notes" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg6)"/>
+        <path d="M112 30a14 14 0 0 1 0 22M120 24a22 22 0 0 1 0 34M128 18a30 30 0 0 1 0 46" style="fill:none;stroke:var(--paper);stroke-width:3.5;stroke-linecap:round"/>
+        <g style="fill:var(--ink)">
+          <ellipse cx="46" cy="64" rx="10" ry="7.5" transform="rotate(-20 46 64)"/><ellipse cx="84" cy="58" rx="10" ry="7.5" transform="rotate(-20 84 58)"/>
+          <rect x="53" y="22" width="4" height="42"/><rect x="91" y="16" width="4" height="42"/><path d="M53 22L95 14V26L53 34Z"/>
+        </g>
+      </symbol>
+      <symbol id="s-planet" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">
+        <rect width="160" height="90" style="fill:var(--bg7)"/>
+        <g style="fill:var(--paper)"><circle cx="18" cy="16" r="1.6"/><circle cx="52" cy="10" r="1.2"/><circle cx="140" cy="22" r="1.6"/><circle cx="124" cy="72" r="1.2"/><circle cx="26" cy="68" r="1.4"/><circle cx="104" cy="12" r="1"/></g>
+        <path d="M142 40l1.6 4.4 4.4 1.6-4.4 1.6-1.6 4.4-1.6-4.4-4.4-1.6 4.4-1.6Z" style="fill:var(--sun)"/>
+        <circle cx="78" cy="46" r="21" style="fill:var(--c2);stroke:var(--ink);stroke-width:var(--sw)"/>
+        <ellipse cx="78" cy="46" rx="38" ry="9" transform="rotate(-16 78 46)" style="fill:none;stroke:var(--ink);stroke-width:calc(5 + var(--sw)*2)"/>
+        <ellipse cx="78" cy="46" rx="38" ry="9" transform="rotate(-16 78 46)" style="fill:none;stroke:var(--c1);stroke-width:5"/>
+        <circle cx="118" cy="24" r="6" style="fill:var(--paper);stroke:var(--ink);stroke-width:var(--sw)"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <header style="height:72px;box-sizing:border-box;padding:0 40px;display:flex;align-items:center;justify-content:space-between">
+    <div style="display:flex;align-items:center;gap:22px">
+      <div style="box-sizing:border-box;height:44px;display:flex;align-items:center;gap:8px;padding:0 16px 0 10px;background:var(--ink);border-radius:10px;color:#fff">
+        <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><path d="M11 4l5 5 5-5" style="fill:none;stroke:#fff;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round"/><rect x="3" y="9" width="26" height="19" rx="6" style="fill:none;stroke:#fff;stroke-width:2.4"/><path d="M13 14.5l7.5 4-7.5 4Z" style="fill:var(--red)"/><path d="M9 28v2.4M23 28v2.4" style="stroke:#fff;stroke-width:2.4;stroke-linecap:round"/></svg>
+        <span style="font-family:'Share Tech Mono',monospace;font-size:24px;letter-spacing:.03em;line-height:1">LocalTube</span>
+      </div>
+      <nav aria-label="Library sections" style="display:flex;align-items:center;gap:8px">
+        <button type="button" style="box-sizing:border-box;height:44px;padding:0 18px;border-radius:10px;background:var(--ink);border:0;color:#fff;font-family:'Share Tech Mono',monospace;font-size:18px;line-height:1;cursor:pointer">Channels</button>
+        <button type="button" style="box-sizing:border-box;height:44px;padding:0 16px;border-radius:10px;background:transparent;border:0;color:var(--ink);font-family:'Share Tech Mono',monospace;font-size:18px;line-height:1;cursor:pointer">Playlists</button>
+        <button type="button" style="box-sizing:border-box;height:44px;padding:0 16px;border-radius:10px;background:transparent;border:0;color:var(--ink);font-family:'Share Tech Mono',monospace;font-size:18px;line-height:1;cursor:pointer">Favorites</button>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px">
+      <div role="status" style="box-sizing:border-box;height:44px;display:flex;align-items:center;gap:10px;padding:0 16px;background:var(--paper);border:2px solid var(--ink);border-radius:10px;font-size:16px;font-weight:700;line-height:1">
+        <span style="width:10px;height:10px;border-radius:50%;background:var(--red);flex:none"></span>Downloading 2 of 9
+      </div>
+      <button type="button" style="box-sizing:border-box;height:44px;display:flex;align-items:center;gap:10px;padding:0 14px 0 2px;border-radius:10px;background:var(--paper);border:2px solid var(--ink);color:var(--ink);font-size:16px;font-weight:700;line-height:1;cursor:pointer">
+        <span data-avatar style="width:36px;height:36px;border-radius:6px;overflow:hidden;display:block;flex:none">
+          <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true" style="display:block"><rect width="36" height="36" style="fill:var(--c2)"/><path d="M5 7l9 5h8l9-5 1 14c-4 8-10 11-14 11S8 29 4 21Z" style="fill:#F28A2E;stroke:var(--ink);stroke-width:2;stroke-linejoin:round"/><path d="M11 24c2 3 4.5 4 7 4s5-1 7-4c-2-1-4-1.5-7-1.5S13 23 11 24Z" style="fill:var(--paper)"/><circle cx="13" cy="18" r="2" style="fill:var(--ink)"/><circle cx="23" cy="18" r="2" style="fill:var(--ink)"/><path d="M16.5 24l1.5 1.8 1.5-1.8Z" style="fill:var(--ink)"/></svg>
+        </span>Maya
+      </button>
+    </div>
+  </header>
+
+  <main style="padding:12px 40px 0">
+
+    <section aria-label="Keep watching" style="box-sizing:border-box;height:280px;display:flex;align-items:center;gap:32px;padding:0 24px;background:#1B1D1C;border-radius:18px;box-shadow:0 6px 0 #0E0F0F,0 14px 18px rgba(27,29,28,.25);color:#fff">
+      <a href="Player.dc.html" style="flex:none;position:relative;display:block;width:340px;height:212px;box-sizing:border-box;background:var(--shell);border-radius:10px;box-shadow:inset 0 0 0 2px var(--shell2);color:inherit;text-decoration:none">
+        <div style="position:absolute;left:20px;top:20px;width:300px;height:132px;box-sizing:border-box;background:var(--label);border-radius:5px;overflow:hidden">
+          <div style="height:10px;background:var(--c2)"></div>
+          <div style="display:flex;height:122px">
+            <div style="width:140px;height:122px;flex:none"><svg width="140" height="122" viewBox="0 0 140 122" style="display:block"><use href="#s-bus" x="-29.800" width="217" height="122"></use></svg></div>
+            <div style="flex:1;min-width:0;padding:10px 10px 0 14px"><div style="font-family:'Gochi Hand',cursive;font-size:28px;line-height:1.02;color:var(--ink)">Wheels on the Bus</div><div style="margin-top:8px;font-family:'Share Tech Mono',monospace;font-size:15px;color:#5A5E5B">Songs</div></div>
+          </div>
+        </div>
+        <div style="position:absolute;left:50%;bottom:14px;width:150px;height:30px;margin-left:-75px;background:#0E0F0F;border-radius:5px">
+          <span style="position:absolute;left:18px;top:4px;width:22px;height:22px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 4px,#D4D4CC 4.5px)"></span>
+          <span style="position:absolute;right:18px;top:4px;width:22px;height:22px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 4px,#D4D4CC 4.5px)"></span>
+        </div>
+      </a>
+
+      <div style="flex:1;min-width:0">
+        <div style="box-sizing:border-box;padding:12px 16px 14px;background:#0C1511;border-radius:10px;font-family:'Share Tech Mono',monospace;color:#9BF3B2">
+          <div style="font-size:28px;line-height:1.1;letter-spacing:.02em">WHEELS ON THE BUS</div>
+          <div style="margin-top:6px;display:flex;justify-content:space-between;font-size:19px;line-height:1.2"><span>SONGS</span><span>6:12 LEFT</span></div>
+          <div style="position:relative;margin-top:12px;height:10px"><div style="position:absolute;left:0;right:0;top:0;height:10px;background:repeating-linear-gradient(90deg,#1F3A2C 0 12px,transparent 12px 16px)"></div><div style="position:absolute;left:0;top:0;width:42%;height:10px;background:repeating-linear-gradient(90deg,#9BF3B2 0 12px,transparent 12px 16px)"></div></div>
+        </div>
+        <div style="margin-top:18px;display:flex;align-items:center;gap:14px">
+          <button type="button" style="box-sizing:border-box;height:56px;display:flex;align-items:center;gap:10px;padding:0 26px 0 20px;border-radius:10px;background:var(--red);border:0;box-shadow:0 5px 0 #A5301C;color:#fff;font-size:20px;font-weight:700;line-height:1;cursor:pointer">
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12-7.5Z" style="fill:#fff"/></svg>Keep watching
+          </button>
+          <button type="button" style="box-sizing:border-box;height:56px;padding:0 24px;border-radius:10px;background:var(--shell2);border:0;box-shadow:0 5px 0 #151716;color:#fff;font-size:20px;font-weight:700;line-height:1;cursor:pointer">Start over</button>
+        </div>
+      </div>
+
+      <div style="flex:none;width:214px;display:flex;flex-direction:column;gap:10px">
+        <a href="Player.dc.html" style="position:relative;display:block;height:70px;box-sizing:border-box;background:var(--shell);border-radius:8px;box-shadow:inset 0 0 0 2px var(--shell2);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:6px;top:6px;right:6px;height:48px;display:flex;background:var(--label);border-radius:4px;overflow:hidden"><div style="width:76px;height:48px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-train"></use></svg></div><div style="flex:1;padding:5px 6px 0 8px;font-family:'Gochi Hand',cursive;font-size:16px;line-height:1.05;color:var(--ink)">How Do Trains Work?</div></div>
+        </a>
+        <a href="Player.dc.html" style="position:relative;display:block;height:70px;box-sizing:border-box;background:var(--shell);border-radius:8px;box-shadow:inset 0 0 0 2px var(--shell2);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:6px;top:6px;right:6px;height:48px;display:flex;background:var(--label);border-radius:4px;overflow:hidden"><div style="width:76px;height:48px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-rainbow"></use></svg></div><div style="flex:1;padding:5px 6px 0 8px;font-family:'Gochi Hand',cursive;font-size:16px;line-height:1.05;color:var(--ink)">Rainbow Colors Song</div></div>
+        </a>
+        <a href="Player.dc.html" style="position:relative;display:block;height:70px;box-sizing:border-box;background:var(--shell);border-radius:8px;box-shadow:inset 0 0 0 2px var(--shell2);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:6px;top:6px;right:6px;height:48px;display:flex;background:var(--label);border-radius:4px;overflow:hidden"><div style="width:76px;height:48px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-sun"></use></svg></div><div style="flex:1;padding:5px 6px 0 8px;font-family:'Gochi Hand',cursive;font-size:16px;line-height:1.05;color:var(--ink)">Why Is the Sky Blue?</div></div>
+        </a>
+      </div>
+    </section>
+
+    <section aria-label="Your channels" style="margin-top:28px">
+      <div style="display:flex;align-items:center;justify-content:space-between;height:44px">
+        <h2 style="margin:0;font-family:'Gochi Hand',cursive;font-weight:400;font-size:36px;line-height:1;color:var(--ink)">Your channels</h2>
+        <div style="display:flex;align-items:center;gap:12px">
+          <button type="button" style="box-sizing:border-box;height:44px;display:flex;align-items:center;gap:8px;padding:0 8px 0 16px;border-radius:10px;background:var(--paper);border:2px solid var(--ink);color:var(--ink);font-size:16px;font-weight:700;line-height:1;cursor:pointer">Up next
+            <span style="box-sizing:border-box;min-width:28px;height:28px;padding:0 8px;display:flex;align-items:center;justify-content:center;background:var(--red);color:#fff;border-radius:10px;font-size:14px;font-weight:700;line-height:1">4</span>
+          </button>
+          <button type="button" style="box-sizing:border-box;height:44px;display:flex;align-items:center;gap:8px;padding:0 12px 0 16px;border-radius:10px;background:var(--paper);border:2px solid var(--ink);color:var(--ink);font-size:16px;font-weight:700;line-height:1;cursor:pointer">Sort: Custom
+            <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" style="fill:none;stroke:var(--ink);stroke-width:2.8;stroke-linecap:round;stroke-linejoin:round"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(4,262px);justify-content:space-between;margin-top:30px">
+
+        <a href="Channel.dc.html" style="position:relative;display:block;width:262px;height:150px;box-sizing:border-box;background:var(--shell);border-radius:10px;box-shadow:inset 0 0 0 2px var(--shell2),0 0 0 4px var(--wall),0 0 0 8px var(--ink),0 12px 16px rgba(27,29,28,.3);transform:translateY(-14px);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:14px;top:14px;width:234px;height:92px;box-sizing:border-box;background:var(--label);border-radius:5px;overflow:hidden">
+            <div style="height:8px;background:var(--c4)"></div>
+            <div style="display:flex;height:84px"><div style="width:118px;height:84px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-tree"></use></svg></div>
+            <div style="flex:1;min-width:0;padding:6px 8px 0 10px"><div style="font-family:'Gochi Hand',cursive;font-size:25px;line-height:1.02;color:var(--ink)">Nature Videos</div><div style="margin-top:6px;font-family:'Share Tech Mono',monospace;font-size:14px;color:#5A5E5B">14 videos</div></div></div>
+          </div>
+          <div style="position:absolute;left:50%;bottom:9px;width:112px;height:24px;margin-left:-56px;background:#0E0F0F;border-radius:4px"><span style="position:absolute;left:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span><span style="position:absolute;right:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span></div>
+          <span style="position:absolute;right:-8px;top:-10px;transform:rotate(3deg);box-sizing:border-box;height:28px;display:flex;align-items:center;padding:0 10px;background:var(--c2);color:var(--ink);border-radius:10px;box-shadow:0 2px 0 rgba(0,0,0,.25);font-size:14px;font-weight:700;line-height:1">11 of 14 ready</span>
+        </a>
+
+        <a href="Channel.dc.html" style="position:relative;display:block;width:262px;height:150px;box-sizing:border-box;background:var(--shell);border-radius:10px;box-shadow:inset 0 0 0 2px var(--shell2),0 3px 0 #0E0F0F,0 10px 14px rgba(27,29,28,.22);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:14px;top:14px;width:234px;height:92px;box-sizing:border-box;background:var(--label);border-radius:5px;overflow:hidden">
+            <div style="height:8px;background:var(--c1)"></div>
+            <div style="display:flex;height:84px"><div style="width:118px;height:84px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><g transform="translate(160 0) scale(-1 1)"><use href="#s-train"></use></g></svg></div>
+            <div style="flex:1;min-width:0;padding:6px 8px 0 10px"><div style="font-family:'Gochi Hand',cursive;font-size:25px;line-height:1.02;color:var(--ink)">Train Rides</div><div style="margin-top:6px;font-family:'Share Tech Mono',monospace;font-size:14px;color:#5A5E5B">6 videos</div></div></div>
+          </div>
+          <div style="position:absolute;left:50%;bottom:9px;width:112px;height:24px;margin-left:-56px;background:#0E0F0F;border-radius:4px"><span style="position:absolute;left:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span><span style="position:absolute;right:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span></div>
+        </a>
+
+        <a href="Channel.dc.html" style="position:relative;display:block;width:262px;height:150px;box-sizing:border-box;background:var(--shell);border-radius:10px;box-shadow:inset 0 0 0 2px var(--shell2),0 3px 0 #0E0F0F,0 10px 14px rgba(27,29,28,.22);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:14px;top:14px;width:234px;height:92px;box-sizing:border-box;background:var(--label);border-radius:5px;overflow:hidden">
+            <div style="height:8px;background:var(--c3)"></div>
+            <div style="display:flex;height:84px"><div style="width:118px;height:84px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-notes"></use></svg></div>
+            <div style="flex:1;min-width:0;padding:6px 8px 0 10px"><div style="font-family:'Gochi Hand',cursive;font-size:25px;line-height:1.02;color:var(--ink)">Songs</div><div style="margin-top:6px;font-family:'Share Tech Mono',monospace;font-size:14px;color:#5A5E5B">12 videos</div></div></div>
+          </div>
+          <div style="position:absolute;left:50%;bottom:9px;width:112px;height:24px;margin-left:-56px;background:#0E0F0F;border-radius:4px"><span style="position:absolute;left:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span><span style="position:absolute;right:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span></div>
+        </a>
+
+        <a href="Channel.dc.html" style="position:relative;display:block;width:262px;height:150px;box-sizing:border-box;background:var(--shell);border-radius:10px;box-shadow:inset 0 0 0 2px var(--shell2),0 3px 0 #0E0F0F,0 10px 14px rgba(27,29,28,.22);color:inherit;text-decoration:none">
+          <div style="position:absolute;left:14px;top:14px;width:234px;height:92px;box-sizing:border-box;background:var(--label);border-radius:5px;overflow:hidden">
+            <div style="height:8px;background:var(--c5)"></div>
+            <div style="display:flex;height:84px"><div style="width:118px;height:84px;flex:none"><svg viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;display:block"><use href="#s-planet"></use></svg></div>
+            <div style="flex:1;min-width:0;padding:6px 8px 0 10px"><div style="font-family:'Gochi Hand',cursive;font-size:25px;line-height:1.02;color:var(--ink)">Science Time</div><div style="margin-top:6px;font-family:'Share Tech Mono',monospace;font-size:14px;color:#5A5E5B">9 videos</div></div></div>
+          </div>
+          <div style="position:absolute;left:50%;bottom:9px;width:112px;height:24px;margin-left:-56px;background:#0E0F0F;border-radius:4px"><span style="position:absolute;left:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span><span style="position:absolute;right:12px;top:3px;width:18px;height:18px;border-radius:50%;background:radial-gradient(circle,#0E0F0F 0 3.4px,#D4D4CC 4px)"></span></div>
+          <span style="position:absolute;right:-8px;top:-10px;transform:rotate(-3deg);box-sizing:border-box;height:28px;display:flex;align-items:center;padding:0 10px;background:var(--c2);color:var(--ink);border-radius:10px;box-shadow:0 2px 0 rgba(0,0,0,.25);font-size:14px;font-weight:700;line-height:1">7 of 9 ready</span>
+        </a>
+
+      </div>
+      <div aria-hidden="true" style="height:16px;margin-top:3px;background:var(--graphite);border-radius:4px;box-shadow:inset 0 2px 0 rgba(255,255,255,.18),0 8px 0 rgba(27,29,28,.12)"></div>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1200,"height":675}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

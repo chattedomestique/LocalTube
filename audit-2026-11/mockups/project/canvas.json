@@ -1,0 +1,185 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-11-24T00:45:00Z"
+  },
+  "title": "LocalTube \u2014 Proposed GUI Mockups",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Who's watching?"
+    },
+    "Library.dc.html": {
+      "x": 1280,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Library"
+    },
+    "Channel.dc.html": {
+      "x": 2560,
+      "y": 0,
+      "w": 1200,
+      "h": 675,
+      "title": "Channel"
+    },
+    "Player.dc.html": {
+      "x": 0,
+      "y": 1095,
+      "w": 1200,
+      "h": 675,
+      "title": "Player controls on a bright frame"
+    },
+    "PlayerError.dc.html": {
+      "x": 1280,
+      "y": 1095,
+      "w": 1200,
+      "h": 675,
+      "title": "Video can't play"
+    },
+    "Setup.dc.html": {
+      "x": 0,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "First run: get downloads ready"
+    },
+    "AddChannel.dc.html": {
+      "x": 1280,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "Add a channel"
+    },
+    "Editing.dc.html": {
+      "x": 2560,
+      "y": 2190,
+      "w": 1200,
+      "h": 675,
+      "title": "Editing: idle prompt and undo"
+    },
+    "LibraryA.dc.html": {
+      "x": 0,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "A: Sticker book"
+    },
+    "LibraryB.dc.html": {
+      "x": 1280,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "B: Tape shelf"
+    },
+    "LibraryC.dc.html": {
+      "x": 2560,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "C: Cubby wall"
+    },
+    "LibraryA2.dc.html": {
+      "x": 3840,
+      "y": 3285,
+      "w": 1200,
+      "h": 675,
+      "title": "A2: Sticker book on your design.md tokens"
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Library.dc.html",
+    "Channel.dc.html",
+    "Player.dc.html",
+    "PlayerError.dc.html",
+    "Setup.dc.html",
+    "AddChannel.dc.html",
+    "Editing.dc.html",
+    "LibraryA.dc.html",
+    "LibraryB.dc.html",
+    "LibraryC.dc.html",
+    "LibraryA2.dc.html"
+  ],
+  "notes": {
+    "t1": {
+      "x": 0,
+      "y": -300,
+      "text": "Viewer: the couch experience",
+      "kind": "title1",
+      "maxW": 3760
+    },
+    "s1": {
+      "x": 0,
+      "y": -170,
+      "w": 760,
+      "size": "m",
+      "text": "Each TV screen is drawn at 1200 x 675 px with the proposed 1x type tokens. That is exactly what a 1920 x 1080 TV shows at pageZoom 1.6, so body text here is 29 px on the TV."
+    },
+    "t2": {
+      "x": 0,
+      "y": 795,
+      "text": "Playback: readable on bright video, and a failure that never strands a child",
+      "kind": "title1",
+      "maxW": 2480
+    },
+    "t3": {
+      "x": 0,
+      "y": 1890,
+      "text": "Grown-ups: first run, adding a channel, safe editing",
+      "kind": "title1",
+      "maxW": 3760
+    },
+    "t4": {
+      "x": 0,
+      "y": 2985,
+      "text": "Looks tried for the Library. The eight screens above currently use A (my palette); A2 is the same layout on the tokens in your design.md",
+      "kind": "title1",
+      "maxW": 5040
+    },
+    "nA": {
+      "x": 0,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "A, Sticker book, on my own palette and fonts (dark chalkboard-green wall, Bagel Fat One, Atkinson). The eight screens above currently use this look. It does NOT follow the tokens in your pasted design.md; see A2."
+    },
+    "nB": {
+      "x": 1280,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "Not chosen. B, Tape shelf. Light wall, matte black deck, handwritten paper labels, a green LCD readout for 'now playing' and a physical red key. Kept for reference; the LCD readout is a candidate idea for the Player."
+    },
+    "nC": {
+      "x": 2560,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "Not chosen. C, Cubby wall. Mustard wall, thick ink dividers, flat unoutlined shapes, mixed-size cubbies, 62 px display type against 16 px body. Kept for reference."
+    },
+    "s2": {
+      "x": 820,
+      "y": -170,
+      "w": 900,
+      "size": "m",
+      "text": "The look is the neobrutalist sticker book (DESIGN.md section 7): 3 px ink outlines, hard shadows, flat colour, and a drawn scene for every picture. Sizes and corner radii are unchanged from the earlier consistency pass."
+    },
+    "nA2": {
+      "x": 3840,
+      "y": 4000,
+      "w": 1200,
+      "size": "m",
+      "text": "A2, the same Library on your design.md exactly: surface #FBFBF9, text #1C293C, primary #FDC800, secondary #432DD7, danger #DC2626, success #16A34A, warning #D97706; Inter for display and UI, JetBrains Mono for counts; type scale 13/15/17/21/27/35; spacing 4/8/12/16/24/32 (page gutter 32). Text colours follow the measured pairs: white on indigo and red, dark on yellow and orange. Green is only ever an icon, because dark text on it is 4.45:1."
+    }
+  },
+  "designSystems": []
+}

@@ -133,7 +133,7 @@
     "t4": {
       "x": 0,
       "y": 2985,
-      "text": "Pick a look: three art directions for the same Library screen",
+      "text": "The look we chose: three art directions tried on the Library, A won",
       "kind": "title1",
       "maxW": 3760
     },
@@ -142,21 +142,28 @@
       "y": 4000,
       "w": 1200,
       "size": "m",
-      "text": "A, Sticker book. Dark chalkboard-green wall, thick ink outlines, hard offset shadows, rotated stickers with name tags that hang off the edge. Bagel Fat One headings. Warmest and most toy-like; focus is a chalk ring plus a 4% lift."
+      "text": "CHOSEN. A, Sticker book. Dark chalkboard-green wall, thick ink outlines, hard offset shadows, rotated stickers with name tags that hang off the edge. Bagel Fat One headings. All eight screens above use it; the rules are in DESIGN.md section 7."
     },
     "nB": {
       "x": 1280,
       "y": 4000,
       "w": 1200,
       "size": "m",
-      "text": "B, Tape shelf. Light wall, matte black deck, handwritten paper labels, a green LCD readout for 'now playing' and a physical red key. The shelf is the layout: channels are tapes you pick up. Gochi Hand and Share Tech Mono; quietest colour, most distinctive metaphor."
+      "text": "Not chosen. B, Tape shelf. Light wall, matte black deck, handwritten paper labels, a green LCD readout for 'now playing' and a physical red key. Kept for reference; the LCD readout is a candidate idea for the Player."
     },
     "nC": {
       "x": 2560,
       "y": 4000,
       "w": 1200,
       "size": "m",
-      "text": "C, Cubby wall. Mustard wall, thick ink dividers, flat unoutlined shapes, mixed-size cubbies. 62 px Gabarito Black against 16 px body; headings live inside cubbies. Boldest and the clearest hierarchy; focus is a white ring (no scale, the wall is packed)."
+      "text": "Not chosen. C, Cubby wall. Mustard wall, thick ink dividers, flat unoutlined shapes, mixed-size cubbies, 62 px display type against 16 px body. Kept for reference."
+    },
+    "s2": {
+      "x": 820,
+      "y": -170,
+      "w": 900,
+      "size": "m",
+      "text": "The look is the neobrutalist sticker book (DESIGN.md section 7): 3 px ink outlines, hard shadows, flat colour, and a drawn scene for every picture. Sizes and corner radii are unchanged from the earlier consistency pass."
     }
   },
   "designSystems": []

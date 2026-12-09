@@ -30,7 +30,7 @@ than 10 (a container around a control = inner radius + inset), a badge radius ot
 concentric with their parent (small avatars 6 px; 96 px+ tiles must be 28% squircles, standalone). Exit code 1 on any
 problem.
 
-## Art-direction exploration (Library screen, three looks)
+## Art-direction exploration (Library screen, three looks) — A was chosen
 
 The sizing rules in `DESIGN.md` (height ruler, 10 px control radius, concentric nesting) are unchanged. These three boards only change the *skin*, using drawn illustration scenes instead of gradients:
 
@@ -41,3 +41,9 @@ The sizing rules in `DESIGN.md` (height ruler, 10 px control radius, concentric 
 | `LibraryC.dc.html` | Cubby wall: mustard wall, ink dividers, flat shapes, mixed-size cubbies, 62 px display type | Gabarito, Lexend | white ring, no scale |
 
 All three share one set of seven SVG scene symbols (`s-bus`, `s-train`, `s-rainbow`, `s-sun`, `s-tree`, `s-notes`, `s-planet`) recoloured through CSS variables. `previews/` holds flat PNG renders. These boards have not been run through `lint.cjs`; run it once a direction is chosen and applied to all screens.
+
+**Result (2026-12-09):** direction A was chosen and all eight screens (`Main`, `Library`, `Channel`, `Player`, `PlayerError`, `Setup`, `AddChannel`, `Editing`) use it. The rules are `DESIGN.md` §7; the shared drawn scenes are `scenes.svgblock` (12 symbols; boards add their own characters and icons in the same recipe). `LibraryB` and `LibraryC` stay as reference only and are not linted. `lint.cjs` now also checks the §7 look (no gradients or blur, 3 px outlines, hard shadows, WCAG text contrast); all eight screens pass:
+
+```bash
+node audit-2026-11/mockups/lint.cjs audit-2026-11/mockups/project   # A/B/C trial boards are expected to flag; copy the eight screens to a temp dir to lint them alone
+```

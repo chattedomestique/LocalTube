@@ -32,6 +32,7 @@ const BOARDS = fs.readdirSync(DIR).filter((f) => f.endsWith('.dc.html')).sort()
     await page.setContent(`<!doctype html><meta charset="utf-8"><style>body{margin:0}button{font-family:inherit}input::placeholder{color:#9A9085;opacity:1}</style>${inner}`)
     const rows = await page.evaluate(() => {
       const out = []
+      const parse0 = (c) => { const m = c.match(/rgba?\(([^)]+)\)/); if (!m) return 0; const v = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number); return v.length > 3 ? v[3] : 1 }
       const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
       const px = (v, r) => (/%$/.test(v) ? (parseFloat(v) / 100) * Math.min(r.width, r.height) : parseFloat(v) || 0)
       const label = (el) => (el.getAttribute('aria-label') || el.value || el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 24)
@@ -54,7 +55,7 @@ const BOARDS = fs.readdirSync(DIR).filter((f) => f.endsWith('.dc.html')).sort()
       })
       document.querySelectorAll('a[href]').forEach((el) => { if (vis(el) && el.getBoundingClientRect().height <= 80) out.push(rec(el, { kind: 'control' })) })
       // badges: use layout height (offsetHeight) so a scaled, focused card still counts
-      document.querySelectorAll('[style*="height:28px"], [style*="height: 28px"]').forEach((el) => { if (vis(el) && el.offsetHeight === 28) out.push(rec(el, { kind: 'badge' })) })
+      document.querySelectorAll('[style*="height:28px"], [style*="height: 28px"]').forEach((el) => { const cs = getComputedStyle(el), filled = (parse0(cs.backgroundColor) > 0) || parseFloat(cs.borderTopWidth) > 0; if (vis(el) && el.offsetHeight === 28 && filled) out.push(rec(el, { kind: 'badge' })) })   // layout wrappers without a fill or edge are not badges
       document.querySelectorAll('[data-avatar]').forEach((el) => {
         if (!vis(el)) return
         const r = el.getBoundingClientRect(), p = el.parentElement.getBoundingClientRect()

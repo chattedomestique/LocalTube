@@ -5,6 +5,8 @@
 > Mockups that follow it: [`audit-2026-11/mockups/`](audit-2026-11/mockups/). A consistency checker for them: [`audit-2026-11/mockups/lint.cjs`](audit-2026-11/mockups/lint.cjs).
 >
 > **Revision 2 (2026-11-24).** Controls are **10 px rounded rectangles, not pills.** This was the owner's decision, made by editing the Channel board; the rest of the system was derived from it (§3).
+>
+> **Revision 3 (2026-12-09).** The look is the **neobrutalist sticker book** (§7): 3 px ink outlines, hard shadows, flat colour, drawn scenes. Sizes, radii and nesting are unchanged; the palette, type, edges, shadows and states in §1, §5 and §8 are superseded by §7.
 
 All numbers are **1× design px**. The TV view is the same layout under `pageZoom` 1.6 (see §9), so nothing here is written twice.
 
@@ -29,7 +31,7 @@ All numbers are **1× design px**. The TV view is the same layout under `pageZoo
 | Gap between controls in a row | **12** (inside a tight group such as a segmented control: **8**; between groups: **16–24**). |
 | Section rhythm | Title → content **12**; section → section **24**; dialog sections **16–20**. |
 | Alignment | Rows use `align-items: center`. Never align controls by baseline, and never nudge with margins. |
-| Borders | **1 px**, always counted *inside* the box. Focus uses `box-shadow`, so it never changes layout. A container never gets a decorative border by accident: check the properties panel after editing. |
+| Borders | **3 px ink** (§7), always counted *inside* the box (hairlines are banned). Focus uses `box-shadow`, so it never changes layout. A container never gets a decorative border by accident: check the properties panel after editing. |
 | Min window | 900 px wide. TV mode is capped so the CSS viewport stays ≥ 900 px (see typography §4.5). |
 
 ---
@@ -131,7 +133,7 @@ An element that is **a full radius away from the corner** does not need to follo
 
 ## 5. Component specs
 
-`H` = a height token from §2. All controls: `display:inline-flex; align-items:center; gap:8px; box-sizing:border-box; height:H; border-radius:10px`.
+`H` = a height token from §2. **Fill, edge, shadow and state skins are in §7.3** (the 1 px edges and translucent fills named below are the pre-rev-3 look). All controls: `display:inline-flex; align-items:center; gap:8px; box-sizing:border-box; height:H; border-radius:10px`.
 
 | Component | Height | Radius | Padding-x | Type | Notes |
 |---|---|---|---|---|---|
@@ -179,14 +181,150 @@ An element that is **a full radius away from the corner** does not need to follo
 
 ---
 
-## 7. Colour, type, motion (pointers only)
+## 7. Direction: neobrutalist sticker book (revision 3)
 
-Don't redefine these here; use them as defined.
+> Chosen by the owner from three trials of the Library screen ([`LibraryA/B/C.dc.html`](audit-2026-11/mockups/project/)); A was selected and the neobrutalism guideline supplied. **Sizing, radius and nesting (§0–§6) are unchanged.** This section replaces the old dark-purple palette, hairline 1 px edges, blurred "on media" fills and `ui-rounded` type. Wherever §5 or §8 name a fill, edge or shadow, §7.3 wins.
 
-- **Colour:** `--bg #110F0E`, `--surface-1…3 #1A1715 / #231F1C / #2E2925`, `--text-1…3 #F3EDE4 / #C2B8AC / #9A9085`, `--accent #B79CFF`, `--accent-ink #1B1033`, `--control-edge #7A6F64`, status `--ok #6EDBA5 / --warn #FFCB5C / --bad #FF7B72`, `--focus #FFF4DD`. Full set and contrast ratios: dsg.md §6.
-- **Type:** Display 40/800 · Title 30/700 · Headline 22/700 · Body 18/500 · Label 16/600 · Caption 14/500. Numbers (durations, counts, percentages) use `tabular-nums`. Font stack `ui-rounded, system-ui, …`. Full table: typography.md §4.2.
-- **Motion:** press 90 ms, hover/focus 140 ms, enter 220 ms, `cubic-bezier(.2,0,0,1)`. All motion collapses under Reduce Motion.
-- **Icons:** one stroke family, **stroke 2.2**, round caps and joins, sized by control (14 / 16 / 20 / 24 / 32 / 40). No emoji as UI icons.
+### 7.1 Intent
+
+*A child's TV library is a sticker book on a chalkboard: flat bright shapes, thick ink outlines and hard shadows, with every picture drawn rather than gradient-filled.*
+
+Neobrutalism supplies the rules (thick outline, hard offset shadow, flat fill, visible focus, AA contrast). LocalTube's own tokens supply the look. The generic neobrutalism preset's tokens are **not** adopted:
+
+| Preset default | Used here | Why |
+|---|---|---|
+| Inter for display and UI | **Bagel Fat One** (display) + **Atkinson Hyperlegible Next** (UI) | Inter is the default of every generated UI; Atkinson is designed for low-vision reading at a distance, which is the TV case. |
+| `#432DD7` indigo secondary | none; **sky `#4CC3F0`** and **grass `#6CC24A`** | Indigo/violet is the strongest "AI made this" signal in the research (audit §typography); the preset's yellow `#FDC800` already matches our sunflower. |
+| Light warm surface `#FBFBF9`, text `#1C293C` | **dark chalkboard wall `#1F3B33`**, chalk `#F2EFE6`, ink `#0F1F19` | A TV in a dim room; light surfaces are reserved for stickers (cards, dialogs). |
+| Type scale 13 · 15 · 17 · 21 · 27 · 35 | §7.2 scale (14 · 16 · 20 · 28 · 46) | Needs a 3× jump from caption to display for ten-foot reading. |
+| Spacing 4 · 8 · 12 · 16 · 24 · 32 | same, plus 48 (§1) | Already a subset. |
+
+### 7.2 Tokens
+
+**Colour.** Every pairing below is a measured WCAG ratio; text must use one of the listed pairs.
+
+| Token | Hex | Role | Allowed text on it (ratio) |
+|---|---|---|---|
+| `--wall` | `#1F3B33` | Page background | `--chalk` 10.6 · chalk @ 78 % 7.1 (secondary) · chalk @ 60 % 4.9 (disabled only) · `--c2` 7.9 · `--c4` 5.5 |
+| `--chalk` | `#F2EFE6` | Text on the wall, selected tab fill | `--ink` 14.9 |
+| `--ink` | `#0F1F19` | **Every outline, every hard shadow**, text on light fills | – |
+| `--paper` | `#FFFFFF` | Card frames, badges, dialogs, light panels | `--ink` 17.1 |
+| `--c1` tomato | `#EE4B2B` | Danger, count badge, error fill | **`--ink` 4.6 only. White on tomato is 3.7: never.** |
+| `--c2` sunflower | `#FFC93C` | **Primary action**, progress fill, selected | `--ink` 11.1 |
+| `--c3` sky | `#4CC3F0` | Info tag, secondary tag | `--ink` 8.4 |
+| `--c4` grass | `#6CC24A` | Success, status chip | `--ink` 7.7 |
+| `--c5` bubblegum | `#FF8DB4` | Tag, avatar ground | `--ink` 7.9 |
+
+Scene-only colours (`--bg1…--bg7`, `--sun`, `--hill`, `--hill2`, `--road`, `--trunk`) live in the illustration system (§7.4) and are never used for UI text or controls. Old token → new: `--bg`→`--wall`, `--text-1`→`--chalk`, `--text-2`→chalk @ 78 %, `--accent`→`--c2`, `--accent-ink`→`--ink`, `--control-edge`→`--chalk` on the wall / `--ink` on light, `--focus`→`--chalk`, `--ok`→`--c4`, `--warn`→`--c2`, `--bad`→`--c1`.
+
+**Type.** Two families, both OFL, both **bundled** (the app is offline, never a web-font link).
+
+| Role | Family | Size / weight | Use |
+|---|---|---|---|
+| Display | Bagel Fat One | 46 / 400 | One per screen, ≤ 5 words: the hero title |
+| Title | Bagel Fat One | 28 / 400 | Section headings |
+| Tag | Bagel Fat One | 17–25 / 400 | Wordmark, channel name tags |
+| Body | Atkinson Hyperlegible Next | 20 / 600 | Sub-lines, dialog body |
+| Label | Atkinson Hyperlegible Next | 16–18 / 700 | Buttons, chips, tabs |
+| Caption | Atkinson Hyperlegible Next | 14 / 700 | Meta, badges, titles under thumbnails (never smaller) |
+
+Display is at least **3×** the caption. Bagel Fat One has one weight: never faux-bold it, never set it below 17 px, never use it for a sentence.
+
+**Outline, shadow, motion.**
+
+| Thing | Rule |
+|---|---|
+| Outline | **3 px `--ink`**, inside the box (§5 heights unchanged). On the wall a control that is transparent uses 3 px `--chalk`. Hairlines (1 px) are banned. |
+| Card frame | 5 px `--paper` frame inside the card, then `box-shadow: 0 0 0 3px ink`; the picture inside is concentric (card 18 → picture 13). |
+| Hard shadow | `X Y 0 ink`, **no blur, no alpha**, same X and Y: controls 3, hero action 4, cards 6, hero card 7, dialogs 8. When the shadow is on a card, add the ring as spread (`6px 6px 0 3px ink`). On a scrim ink is invisible, so dialogs use a 3 px chalk ring and no shadow. |
+| Rotation | Static only. Hero picture ≤ 1.2°, cards ≤ 1°, name tags ≤ 3°. **Never rotate a control or any text under 17 px.** |
+| Press | Hover `translate(-1px,-1px)` + shadow +1; pressed `translate(3px,3px)` + shadow 0, 90 ms. No bounce, no overshoot, no looping animation. Reduce Motion removes the translate and keeps the ring. |
+| Fill | Flat. **No gradients, no blur, no translucency** except the secondary-text alpha above and the scrim. |
+
+### 7.3 Skins
+
+Size, radius and padding come from §2 and §5; this table adds fill, edge, shadow and states. "Wall" rows sit on `--wall`; "Light" rows sit on paper or chalk.
+
+| Component | Fill / text | Edge / shadow | Notes and states |
+|---|---|---|---|
+| **Primary** | `--c2` / `--ink` | 3 ink · shadow 3 (`lg`: 4) | Hover and pressed as §7.2. One per row. Disabled: `rgba(242,239,230,.14)` fill, chalk @ 60 % text, 3 px dashed chalk @ 60 %, no shadow. **Never `opacity`.** |
+| **Secondary** | transparent / `--chalk` (Light: `--ink`) | 3 chalk (Light: ink), no shadow | Same size as the primary beside it. |
+| **Ghost** | transparent / `--chalk` | none | Text-only; keeps the 44 hit area. |
+| **On media** | `--ink` / `--paper` | 3 paper, no shadow | Replaces the translucent black. Solid, never blurred. |
+| **Tab** | selected `--chalk` / `--ink`, 3 ink, shadow 3 · others transparent / `--chalk` | | Selected tab is a raised key; the old underline tab is retired. Bar height stays 56 with 44 tabs centred. |
+| **Status chip** | `--c4` / `--ink` | 3 ink, no shadow | Display only, 44 in the header row. |
+| **Badge (28)** | `--paper` / `--ink` (count badge `--c1` / `--ink`) | 3 ink | 14/700, radius 10, overlays at inset 8. |
+| **Name tag** | any `--c1…--c5` / `--ink` | 3 ink, radius 10, 28 high, rotated −3° | Hangs off the card's lower left edge; never covers the picture's subject. |
+| **Field** | `--paper` / `--ink` | 3 ink · focus ring | Placeholder `#5A6B64` (5.6 on paper). |
+| **Option row** | Light: `--paper`; selected `--c2` | 3 ink | Selected also shows a ✓ so colour is never the only cue. |
+| **Progress** | track chalk @ 14 %, fill `--c2` | 3 ink border, radius 8 (bar 16 high) | 8 px thin variant on stickers: fill `--ink`. |
+| **Card** | frame `--paper` | §7.2 frame + shadow | Title and meta sit on the wall in chalk, or in a name tag. |
+| **Dialog / sheet** | `--paper` / `--ink` | 3 ink border, **3 px chalk ring outside**, radius 26, scrim `rgba(15,31,25,.78)` | Controls inside are Light skins. |
+| **Toast** | `--ink` / `--chalk` | 3 chalk border, radius 16, height 56 | Undo is a `--c2` button, 44. |
+| **Player bar** | `--ink` / `--paper` | 3 paper border, radius 20, height 64 | Play disc `--c2` with an ink glyph; no blur over video. |
+| **Focus** | – | Wall: `0 0 0 3px wall, 0 0 0 7px chalk`. Light: `0 0 0 3px paper, 0 0 0 7px ink`. Card: scale 1.04 + `0 0 0 3px ink, 0 0 0 9px chalk` | Visible on every control; the ring never changes layout. |
+| **Error** | `--c1` / `--ink` | 3 ink | Always paired with an icon and words. |
+
+### 7.4 Illustration
+
+- **Every picture a child sees is a drawn scene**, not a gradient or a grey box. The shared set is [`audit-2026-11/mockups/scenes.svgblock`](audit-2026-11/mockups/scenes.svgblock): twelve `<symbol>`s (`s-bus`, `s-train`, `s-rainbow`, `s-sun`, `s-tree`, `s-notes`, `s-planet`, `s-count`, `s-duck`, `s-whale`, `s-bug`, `s-moon`) on a 160 × 90 canvas, recoloured only through the CSS variables above.
+- A scene has a flat sky, 2–4 flat shapes, one 2.5 px ink outline (`--sw`), and no gradient or texture. New scenes follow that recipe and are added to the shared file.
+- **Real downloaded thumbnails** take the same card frame, outline and shadow; the drawn scenes are the fallback and the empty state, so a library never shows a grey box.
+- Avatars (§4) are flat ink-outlined characters on a `--c1…--c5` ground.
+- Icons keep §7's stroke family but at stroke 2.5–3 with round caps, drawn in `--ink` or `--chalk`.
+
+### 7.5 Accessibility (WCAG 2.2 AA)
+
+Each is testable:
+
+- Text ≥ 4.5 : 1 against its fill, from the pairs in §7.2 only. Large text (≥ 24 px, or ≥ 18.7 px bold) ≥ 3 : 1.
+- Every control and card boundary ≥ 3 : 1 against what is behind it (`--paper`, `--c2`, `--c4`, chalk on `--wall`: all ≥ 5).
+- A focus indicator on every control, ≥ 3 : 1, never clipped, never layout-changing.
+- Colour is never the only cue: selected = fill **and** ✓ or weight; error = fill **and** icon **and** words; "ready" = badge text.
+- Hit targets ≥ 44 on viewer screens (§2). Reading order equals visual order; tilted stickers do not change DOM order.
+- Reduce Motion: no transform animation. Dyslexia/low vision: Atkinson is the UI face; Bagel Fat One is never used for anything a child must read to act (the action is always a labelled button).
+
+### 7.6 Content and tone
+
+Short, warm, concrete. A button says what it does ("Resume", "Start over", "Add channel"); a title is the video's own name; a status says a number ("6 min left", "11 of 14 ready").
+
+| Do | Don't |
+|---|---|
+| "This video needs a little fixing" | "Playback error 0x1A" |
+| "Pick something else to watch for now." | "Please try again later." |
+| "Locks in 18 s" | "Session timeout imminent" |
+
+### 7.7 Anti-patterns (ban list)
+
+1. Gradients of any kind (fills, avatars, scrims), and glass / backdrop blur.
+2. Purple, indigo or violet anywhere; near-black plus a single acid accent; cream plus terracotta (second-order defaults).
+3. Inter, `system-ui` or `ui-rounded` as a display face; Bagel Fat One for sentences.
+4. 1 px hairline borders; soft or blurred shadows; coloured glows; mixed shadow directions.
+5. A row of identical rounded cards with an icon-in-a-rounded-square above a centred headline.
+6. White text on tomato (3.7 : 1); any text not in §7.2's pairs.
+7. A rotated control, or rotation above the §7.2 limits; looping animation; emoji as UI icons.
+8. A grey box or generic play triangle where a scene belongs.
+9. More than five accent colours on one screen; two shadow sizes on the same row.
+
+### 7.8 Migration
+
+- **Tokens:** swap the values behind the existing names using the §7.2 mapping, so components keep compiling; then replace gradient avatars, `ui-rounded` stacks and 1 px borders. Search the WebUI CSS for `linear-gradient`, `backdrop-filter`, `blur(`, `1px solid`, `ui-rounded`.
+- **Fonts:** add the two woff2 files under `WebUI/public/fonts/`, declare `@font-face` with `font-display: block`, and register them for the SwiftUI overlay (`CTFontManagerRegisterFontsForURL`). Keep `system-ui` as the metric-compatible fallback only.
+- **Player overlay (SwiftUI):** mirror §7.3 with `Color.lt*` constants; replace `.ultraThinMaterial` with solid ink; no `blur`.
+- **Thumbnails:** generate the drawn fallback from the scene set keyed by channel, not by a hash gradient.
+- **Boards:** all eight mockups are converted; `Library.dc.html` is the reference implementation.
+
+### 7.9 QA checklist (adds to §10)
+
+- [ ] Every outline is 3 px ink or chalk; no 1 px lines.
+- [ ] Every shadow is `X Y 0 ink`, no blur, no alpha, and X = Y.
+- [ ] No `linear-gradient`, `radial-gradient`, `backdrop-filter` or `blur(` in the screen.
+- [ ] No text on tomato except ink; all text pairs come from §7.2.
+- [ ] Every picture is a card-framed scene or a real thumbnail; none is a grey box.
+- [ ] Display type ≥ 3× caption; Bagel Fat One only for ≤ 5-word titles and tags.
+- [ ] Rotations: hero ≤ 1.2°, cards ≤ 1°, tags ≤ 3°, no controls.
+- [ ] Focus ring visible on every control and card; disabled uses the dashed edge, not `opacity`.
+- [ ] Dialogs are paper with a chalk ring and a solid scrim; the toast and player bar are ink.
 
 ---
 
@@ -288,6 +426,7 @@ Before merging any UI change, check:
 - [ ] Disabled uses the surface fill, not `opacity`.
 - [ ] Viewer screens use `md` or larger; `sm` appears only on admin screens.
 - [ ] Nothing important is hover-only; every control shows a focus ring.
+- [ ] The §7.9 neobrutalism checklist passes (3 px ink outlines, hard shadows, no gradients or blur, tomato only with ink text, drawn scenes).
 
 `audit-2026-11/mockups/lint.cjs` runs these checks on the mockup sources. It measures every button, input, status chip, 28 px badge and `data-avatar` element, and fails on: a height off the ruler; a row that mixes heights; a control radius other than 10 (a container around a control must be inner radius + inset; the segmented inner buttons 10 − inset; 64 px+ transport circles are allowed); a badge radius other than 10; an avatar that is not concentric with its parent, or a 96 px+ tile that is not a 28 % squircle or sits in a rounded parent. A version that runs the same measurements against the live app through the mock-bridge harness is part of the test plan (gameplan item 19).
 
@@ -301,10 +440,13 @@ node audit-2026-11/mockups/lint.cjs audit-2026-11/mockups/project
 
 **Made.**
 
+0. **The look is the neobrutalist sticker book, direction A** (owner, 2026-12-09, by selecting it on the canvas and supplying the neobrutalism guideline). Palette, fonts and edge rules are in §7; the preset's Inter and indigo were deliberately not adopted (§7.1). Flipping back is a values change (§7.2 mapping), not a restructure.
 1. **Controls are 10 px rounded rectangles, not pills** (owner, on the Channel board, 2026-11-24). Everything else in §3–§5 follows from it.
 2. **Two assumptions I made while applying it, easy to flip:** icon-only buttons and the overlay buttons on thumbnails are 10 px rounded squares (not circles); 28 px badges use the same 10.
 
 **Still open.**
+
+0. **Bundling Bagel Fat One and Atkinson Hyperlegible Next** (both OFL): confirm the licence text ships in the app's About window and that Bagel Fat One's single weight reads at TV distance at 17 px tags (it does in the mockups at 1.6×; verify on a real screen).
 
 1. **Filter chips at 44 instead of 36.** More consistent and TV-safe, but heavier next to dense lists. Recommendation: accept in viewer screens; use `sm` for the whole row on admin screens.
 2. **Small avatars as 6 px rounded squares.** The real app's `ProfileAvatar` draws squircles at every size (radius .20–.32), so adopting §4 changes the profile chip, the picker thumbnails and the profile editor. Recommendation: adopt it; it is the only way avatars fit a 10 px chip.

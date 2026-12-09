@@ -8,6 +8,9 @@
 //   4. a 28px badge whose radius is not 10
 //   5. an [data-avatar] that is not concentric with its parent (radius = parent radius - inset), or a
 //      96px+ tile that is not a 28% squircle or is nested in a rounded parent
+//   6. (rev 3, DESIGN.md section 7) the neobrutalist look: no gradients / blur / ui-rounded, controls have a 0 or 3px border (no
+//      1-2px hairlines), shadows have no blur, and every piece of text meets WCAG contrast (4.5, or 3 for large text) against the
+//      nearest opaque background it sits on
 // Not measured as controls: profile tiles (buttons taller than 100px), underline tabs (radius 0).
 const fs = require('fs')
 const path = require('path')
@@ -91,6 +94,39 @@ const BOARDS = fs.readdirSync(DIR).filter((f) => f.endsWith('.dc.html')).sort()
         if (Math.abs(a.radius - want) > 1.5) bad.push(`avatar ${a.size}px radius ${a.radius} is not concentric: parent radius ${a.parentRadius} - inset ${Math.round(a.off)} = ${want}`)
       }
     })
+
+    // ---- rev 3 look checks -------------------------------------------------------------------------------------------------
+    const markup = inner
+    ;[[/gradient\(/, 'gradient fill (banned, DESIGN.md 7.7)'], [/backdrop-filter|blur\(/, 'blur / backdrop-filter (banned)'], [/ui-rounded/, 'ui-rounded display stack (banned)'],
+      [/[:;"]\s*border(?:-[a-z]+)?\s*:\s*1px\b/, '1px hairline border (banned; outlines are 3px)']].forEach(([re, msg]) => { if (re.test(markup)) bad.push(msg) })
+    const look = await page.evaluate(() => {
+      const out = [], seen = new Set()
+      const parse = (s) => { const m = s.match(/rgba?\(([^)]+)\)/); if (!m) return null; const v = m[1].split(/[ ,\/]+/).filter(Boolean).map(Number); return { r: v[0], g: v[1], b: v[2], a: v.length > 3 ? v[3] : 1 } }
+      const over = (f, b) => ({ r: f.r * f.a + b.r * (1 - f.a), g: f.g * f.a + b.g * (1 - f.a), b: f.b * f.a + b.b * (1 - f.a), a: 1 })
+      const lum = (c) => { const f = (x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4) }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b) }
+      const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05) }
+      const bgOf = (el) => { const layers = []; for (let e = el; e && e.nodeType === 1; e = e.parentElement) { const c = parse(getComputedStyle(e).backgroundColor); if (c && c.a > 0) { layers.push(c); if (c.a >= 0.99) break } } let base = { r: 255, g: 255, b: 255, a: 1 }; for (let i = layers.length - 1; i >= 0; i--) base = over(layers[i], base); return base }
+      const hex = (c) => '#' + [c.r, c.g, c.b].map((x) => Math.round(x).toString(16).padStart(2, '0')).join('')
+      document.querySelectorAll('body *').forEach((el) => {
+        if (el.closest('svg') || el.closest('[aria-hidden=true]')) return
+        const cs = getComputedStyle(el), r = el.getBoundingClientRect()
+        if (cs.display === 'none' || cs.visibility === 'hidden' || r.width === 0) return
+        const label = (el.getAttribute('aria-label') || el.innerText || el.tagName).trim().replace(/\s+/g, ' ').slice(0, 22)
+        const isCtl = el.tagName === 'BUTTON' || el.tagName === 'INPUT' || el.getAttribute('role') === 'status'
+        if (isCtl && r.height <= 100) { const bw = parseFloat(cs.borderTopWidth); if (bw > 0 && Math.abs(bw - 3) > 0.01) out.push(`control border is ${bw}px, outlines are 3px: ${el.tagName.toLowerCase()} "${label}"`) }
+        if (cs.boxShadow && cs.boxShadow !== 'none') { const layers = cs.boxShadow.match(/rgba?\([^)]*\)[^,]*?(?=,\s*rgba?\(|$)/g) || [cs.boxShadow]; layers.forEach((l) => { const nums = l.replace(/rgba?\([^)]*\)/, '').trim().split(/\s+/).map(parseFloat); if (nums.length >= 3 && nums[2] > 0.01) out.push(`shadow with blur ${nums[2]}px (hard shadows only): "${label}"`) }) }
+        const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length)
+        if (!hasText) return
+        const fg0 = parse(cs.color); if (!fg0) return
+        const bg = bgOf(el), fg = over(fg0, bg), cr = ratio(fg, bg)
+        const size = parseFloat(cs.fontSize), bold = parseInt(cs.fontWeight, 10) >= 700
+        const large = size >= 24 || (size >= 18.66 && bold), need = large ? 3 : 4.5
+        const key = label + hex(fg) + hex(bg)
+        if (cr + 0.005 < need && !seen.has(key)) { seen.add(key); out.push(`text contrast ${cr.toFixed(2)} < ${need} (${hex(fg)} on ${hex(bg)}, ${size}px): "${label}"`) }
+      })
+      return out
+    })
+    look.forEach((m) => bad.push(m))
     const n = (k) => rows.filter((r) => r.kind === k).length
     console.log(`\n== ${f}  (${controls.length} controls, ${n('badge')} badges, ${n('avatar')} avatars)`)
     console.log(bad.length ? bad.map((b) => '   x ' + b).join('\n') : '   ok')

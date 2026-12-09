@@ -49,6 +49,7 @@ const BOARDS = fs.readdirSync(DIR).filter((f) => f.endsWith('.dc.html')).sort()
             return
           }
         }
+        if (el.getAttribute('role') === 'status' && Math.round(r.height) === 28) return   // a 28px status badge, measured below
         out.push(rec(el, { kind: 'control' }))
       })
       document.querySelectorAll('a[href]').forEach((el) => { if (vis(el) && el.getBoundingClientRect().height <= 80) out.push(rec(el, { kind: 'control' })) })

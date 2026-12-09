@@ -221,7 +221,7 @@ Scene-only colours (`--bg1…--bg7`, `--sun`, `--hill`, `--hill2`, `--road`, `--
 
 | Role | Family | Size / weight | Use |
 |---|---|---|---|
-| Display | Bagel Fat One | 46 / 400 | One per screen, ≤ 5 words: the hero title |
+| Display | Bagel Fat One | 46 / 400 | One per screen, ≤ 6 words, at most two lines: the hero title |
 | Title | Bagel Fat One | 28 / 400 | Section headings |
 | Tag | Bagel Fat One | 17–25 / 400 | Wordmark, channel name tags |
 | Body | Atkinson Hyperlegible Next | 20 / 600 | Sub-lines, dialog body |
@@ -321,7 +321,7 @@ Short, warm, concrete. A button says what it does ("Resume", "Start over", "Add 
 - [ ] No `linear-gradient`, `radial-gradient`, `backdrop-filter` or `blur(` in the screen.
 - [ ] No text on tomato except ink; all text pairs come from §7.2.
 - [ ] Every picture is a card-framed scene or a real thumbnail; none is a grey box.
-- [ ] Display type ≥ 3× caption; Bagel Fat One only for ≤ 5-word titles and tags.
+- [ ] Display type ≥ 3× caption; Bagel Fat One only for ≤ 6-word titles and tags.
 - [ ] Rotations: hero ≤ 1.2°, cards ≤ 1°, tags ≤ 3°, no controls.
 - [ ] Focus ring visible on every control and card; disabled uses the dashed edge, not `opacity`.
 - [ ] Dialogs are paper with a chalk ring and a solid scrim; the toast and player bar are ink.

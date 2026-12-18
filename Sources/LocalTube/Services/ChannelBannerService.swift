@@ -16,27 +16,25 @@ enum ChannelBannerService {
         sanitizedFolderName: String,
         rootFolder: String
     ) async -> String? {
+        guard LibraryPaths.isSafeComponent(sanitizedFolderName) else { return nil }
         let destDir = (rootFolder as NSString).appendingPathComponent(sanitizedFolderName)
         let destPath = (destDir as NSString).appendingPathComponent("banner.jpg")
 
-        // Already cached — skip re-download
-        if FileManager.default.fileExists(atPath: destPath) {
+        // Already cached — skip re-download. A zero-byte leftover from an
+        // interrupted earlier attempt is not a banner (it used to be returned
+        // forever).
+        if let size = (try? FileManager.default.attributesOfItem(atPath: destPath))?[.size] as? NSNumber,
+           size.int64Value > 0 {
             return destPath
         }
 
+        // --playlist-items 1 fetches just one video entry but still includes
+        // all channel-level thumbnail metadata (banner, avatar, etc.) in the
+        // top-level JSON object. The builder validates the reference and adds
+        // `--ignore-config` / `--`.
+        guard let arguments = try? YtDlpArguments.banner(channelRef: youtubeChannelId) else { return nil }
         let ytDlp = await ChannelResolverService.findYtDlp()
-        let channelURL = makeChannelURL(youtubeChannelId)
-
-        // --playlist-items 0 returns empty output; --playlist-items 1 fetches
-        // just one video entry but still includes all channel-level thumbnail
-        // metadata (banner, avatar, etc.) in the top-level JSON object.
-        let json = try? await ShellRunner.run(ytDlp, args: [
-            "--dump-single-json",
-            "--flat-playlist",
-            "--playlist-items", "1",
-            "--no-warnings",
-            channelURL
-        ])
+        let json = try? await ShellRunner.run(ytDlp, args: arguments, background: true)
         guard let json, !json.isEmpty,
               let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -48,7 +46,9 @@ enum ChannelBannerService {
         guard let bannerURL = extractBannerURL(from: obj) else { return nil }
 
         // Download to disk
-        guard let url = URL(string: bannerURL) else { return nil }
+        // https only: the URL comes out of yt-dlp's JSON, so nothing else
+        // (file:, ftp:, http:) is ever fetched.
+        guard let url = URL(string: bannerURL), url.scheme?.lowercased() == "https" else { return nil }
         do {
             try FileManager.default.createDirectory(
                 atPath: destDir,
@@ -105,16 +105,4 @@ enum ChannelBannerService {
         guard let result = best, result.score > 0 else { return nil }
         return result.url
     }
-
-    /// Constructs a channel URL that works for UC... IDs, @handles, and bare names.
-    private static func makeChannelURL(_ youtubeChannelId: String) -> String {
-        if youtubeChannelId.hasPrefix("UC") || youtubeChannelId.hasPrefix("HC") {
-            return "https://www.youtube.com/channel/\(youtubeChannelId)"
-        } else if youtubeChannelId.hasPrefix("@") {
-            return "https://www.youtube.com/\(youtubeChannelId)"
-        } else {
-            return "https://www.youtube.com/@\(youtubeChannelId)"
-        }
-    }
-
 }

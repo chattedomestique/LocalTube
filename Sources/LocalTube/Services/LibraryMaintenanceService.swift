@@ -37,6 +37,12 @@ struct LibraryScanResult: Sendable {
     /// yt-dlp leftovers (.part / .ytdl) not belonging to a live download.
     var partialFiles = 0
     var bannersHealed = 0
+    /// Non-ready videos whose finished file was found at its reserved path
+    /// and promoted to ready (D9).
+    var adoptedDownloads = 0
+    /// True when too many files were missing to be believable (volume swap,
+    /// renamed folder): nothing was re-queued and no state was changed.
+    var requeueHeld = false
     var errors: [String] = []
 
     func bridgePayload() -> [String: Any] {
@@ -53,6 +59,8 @@ struct LibraryScanResult: Sendable {
             "orphanBytes": orphanBytes,
             "partialFiles": partialFiles,
             "bannersHealed": bannersHealed,
+            "adoptedDownloads": adoptedDownloads,
+            "requeueHeld": requeueHeld,
             "errors": errors,
         ]
     }
@@ -115,6 +123,9 @@ struct LibraryRelocationResult: Sendable {
     var movedChannels = 0
     var rewrittenPaths = 0
     var failedChannels: [String] = []
+    /// Files that exist in both the old and the new folder with different
+    /// contents. Both copies were kept (F11); at most 20 are listed.
+    var conflicts: [String] = []
     var message = ""
 
     func bridgePayload() -> [String: Any] {
@@ -125,6 +136,7 @@ struct LibraryRelocationResult: Sendable {
             "movedChannels": movedChannels,
             "rewrittenPaths": rewrittenPaths,
             "failedChannels": failedChannels,
+            "conflicts": conflicts,
             "message": message,
         ]
     }
@@ -170,12 +182,35 @@ final class LibraryMaintenanceService {
         self.appState = appState
     }
 
+    // MARK: - Mass-missing guard (L12, F10, PS-12)
+
+    /// The most missing files a verify pass will believe: `max(5, 25 % of the
+    /// ready videos)`. Above it the cause is almost certainly the volume
+    /// (another disk mounted at the same path, a renamed folder, a share that
+    /// is only half mounted), not hundreds of deleted files.
+    nonisolated static func massMissingLimit(readyCount: Int) -> Double {
+        max(5, 0.25 * Double(max(0, readyCount)))
+    }
+
+    /// True when re-queueing `missing` of `ready` videos must be held back.
+    nonisolated static func shouldHoldRequeue(missing: Int, ready: Int) -> Bool {
+        Double(missing) > massMissingLimit(readyCount: ready)
+    }
+
+    nonisolated static func massMissingMessage(missing: Int) -> String {
+        "\(missing) files are missing — looks like the library volume changed; "
+        + "not re-downloading automatically. Run Verify again after checking the drive."
+    }
+
     // MARK: - Verify / Rescan
 
     /// Reconciles the database with the files on disk.
     ///
     /// - `requeueMissing`: put ready videos whose file is gone back in the
     ///   download queue (the TODO's "refresh channel for missing videos").
+    ///   Held back entirely when the missing count is implausible
+    ///   (`shouldHoldRequeue`): then no video changes state and `errors`
+    ///   explains why.
     /// - `preferCurrentRoot`: when a file exists both at its stored path
     ///   and at the same relative path under the current root, prefer the
     ///   current root (used right after "adopt").
@@ -201,6 +236,13 @@ final class LibraryMaintenanceService {
             lastScanResult = result
             return result
         }
+
+        // A finished file sitting at a reserved path of a non-ready video (the
+        // success write failed, the app died between "renamed" and "saved")
+        // becomes ready BEFORE the scan, so the scan sees the true state.
+        // `adoptFinishedDownloads` validates with ffprobe, skips videos that
+        // have a running download and does nothing while someone is watching.
+        result.adoptedDownloads = await appState.downloadService.adoptFinishedDownloads()
 
         let channels = appState.channels
         let videosByChannel = appState.videos
@@ -237,9 +279,9 @@ final class LibraryMaintenanceService {
         }
         if !healedVideos.isEmpty {
             let snapshot = healedVideos
-            await appState.persist("verify heal paths") {
+            appState.library.persistOrdered("verify heal paths") { database in
                 for v in snapshot {
-                    try await DatabaseService.shared.updateVideoPaths(
+                    try await database.updateVideoPaths(
                         id: v.id, localFilePath: v.localFilePath, thumbnailPath: v.thumbnailPath
                     )
                 }
@@ -254,39 +296,49 @@ final class LibraryMaintenanceService {
             appState.channels[idx].bannerPath = heal.bannerPath
             let cid = heal.channelId
             let path = heal.bannerPath
-            await appState.persist("verify heal banner") {
-                try await DatabaseService.shared.updateChannelBanner(id: cid, bannerPath: path)
+            appState.library.persistOrdered("verify heal banner") { database in
+                try await database.updateChannelBanner(id: cid, bannerPath: path)
             }
             result.bannersHealed += 1
         }
 
         // ── Missing files ────────────────────────────────────────────────
         result.missingFiles = scan.missing.count
-        if !scan.missing.isEmpty {
-            var toPersist: [Video] = []
+        if scan.missing.isEmpty {
+            appState.missingRequeueHeld = false
+        } else if Self.shouldHoldRequeue(missing: scan.missing.count, ready: scan.readyVideos) {
+            // Hold: nothing changes state, nothing is queued. The videos stay
+            // `ready` (still playable if the drive comes back).
+            result.requeueHeld = true
+            result.errors.append(Self.massMissingMessage(missing: scan.missing.count))
+            appState.missingRequeueHeld = true
+            AppLogger.error("Verify: \(scan.missing.count) of \(scan.readyVideos) ready files missing — requeue held back")
+        } else {
+            appState.missingRequeueHeld = false
+            let now = Date()
+            var toEnqueue: [UUID: [Video]] = [:]
             for videoId in scan.missing {
-                guard var v = appState.videoById(videoId) else { continue }
+                guard appState.videoById(videoId) != nil else { continue }
                 if requeueMissing {
-                    v.downloadState = .queued
-                    v.downloadError = nil
+                    // Column-scoped, ordered; keeps whatever the user did to
+                    // the row meanwhile (PS-05).
+                    guard appState.library.persistDownloadQueued(id: videoId, keepProgress: false),
+                          let v = appState.videoById(videoId) else { continue }
+                    toEnqueue[v.channelId, default: []].append(v)
                 } else {
-                    v.downloadState = .error
-                    v.downloadError = "Video file is missing from the library folder."
+                    // Parked (no automatic retry): the admin decides.
+                    appState.library.persistDownloadFailed(
+                        id: videoId,
+                        kind: DownloadFailureKind.environment.rawValue,
+                        message: "Video file is missing from the library folder.",
+                        attemptCount: 0, lastAttemptAt: now, nextAttemptAt: nil
+                    )
                 }
-                v.downloadProgress = 0
-                appState.updateVideo(v)
-                toPersist.append(v)
             }
-            let snapshot = toPersist
-            await appState.persist("verify missing files") {
-                try await DatabaseService.shared.persistVideos(snapshot)
-            }
-            if requeueMissing {
-                for v in toPersist {
-                    guard let channel = appState.channelById(v.channelId) else { continue }
-                    await appState.downloadService.enqueue(video: v, channel: channel)
-                    result.requeued += 1
-                }
+            for (channelId, vids) in toEnqueue {
+                guard let channel = appState.channelById(channelId) else { continue }
+                await appState.downloadService.enqueue(videos: vids, channel: channel)
+                result.requeued += vids.count
             }
             AppLogger.info("Verify: \(scan.missing.count) video file(s) missing, \(result.requeued) re-queued")
         }
@@ -298,18 +350,56 @@ final class LibraryMaintenanceService {
         }
 
         lastScanResult = result
-        AppLogger.info("Verify complete: \(result.readyVideos)/\(result.totalVideos) ready, \(result.missingFiles) missing, \(result.orphanFiles) orphan file(s), \(result.partialFiles) partial file(s)")
+        AppLogger.info("Verify complete: \(result.readyVideos)/\(result.totalVideos) ready, \(result.missingFiles) missing, \(result.orphanFiles) orphan file(s), \(result.partialFiles) partial file(s), \(result.adoptedDownloads) adopted")
         return result
     }
 
+    // MARK: - Deferred background work (PL-07, SD-11)
+
+    private var deferredThumbnailIds: [UUID] = []
+    private var deferredThumbnailRoot: String?
+
+    /// True while thumbnails are waiting for playback to end.
+    var hasDeferredWork: Bool { !deferredThumbnailIds.isEmpty }
+
+    /// Restarts background work that stopped because a video was being
+    /// watched. Called from `AppState.resumeDeferredWork()` when the gate
+    /// stops reporting "watching" (player closed + grace over). Does nothing
+    /// while still watching.
+    func resumeDeferredWork() {
+        guard let appState, !appState.downloadGate.isWatching,
+              !deferredThumbnailIds.isEmpty, let root = deferredThumbnailRoot else { return }
+        let ids = deferredThumbnailIds
+        deferredThumbnailIds = []
+        scheduleThumbnailRegeneration(videoIds: ids, root: root)
+    }
+
+    /// Sequential ffmpeg frame grabs. The player's state is consulted before
+    /// EVERY item: the moment someone starts watching, the loop stops, keeps
+    /// what is left and waits for `resumeDeferredWork()`.
     private func scheduleThumbnailRegeneration(videoIds: [UUID], root: String) {
         thumbnailRegenTask?.cancel()
+        // Anything that was already waiting is merged in (order kept, no dupes).
+        var queue = deferredThumbnailIds
+        let queued = Set(queue)
+        queue.append(contentsOf: videoIds.filter { !queued.contains($0) })
+        deferredThumbnailIds = []
+        let work = queue
         thumbnailRegenTask = Task { [weak self] in
             guard let self, let appState = self.appState else { return }
             var updatedBatch: [Video] = []
-            for id in videoIds {
+            defer {
+                if !updatedBatch.isEmpty { self.onVideosUpdated?(updatedBatch) }
+            }
+            for (index, id) in work.enumerated() {
                 if Task.isCancelled { break }
-                guard var v = appState.videoById(id),
+                if appState.downloadGate.isWatching {
+                    self.deferredThumbnailIds = Array(work[index...])
+                    self.deferredThumbnailRoot = root
+                    AppLogger.info("Thumbnail regeneration paused while watching: \(work.count - index) left")
+                    return
+                }
+                guard let v = appState.videoById(id),
                       v.downloadState == .ready,
                       let channel = appState.channelById(v.channelId) else { continue }
                 let thumbsDir = channel.thumbnailsPath(rootFolder: root)
@@ -325,16 +415,12 @@ final class LibraryMaintenanceService {
                       var latest = appState.videoById(id) else { continue }
                 latest.thumbnailPath = dest
                 latest.thumbnailVersion += 1
-                v = latest
-                appState.updateVideoAndPersist(v, context: "regen thumbnail")
-                updatedBatch.append(v)
+                appState.updateVideoAndPersist(latest, context: "regen thumbnail")
+                updatedBatch.append(latest)
                 if updatedBatch.count >= 10 {
                     self.onVideosUpdated?(updatedBatch)
                     updatedBatch.removeAll()
                 }
-            }
-            if !updatedBatch.isEmpty {
-                self.onVideosUpdated?(updatedBatch)
             }
         }
     }
@@ -411,17 +497,25 @@ final class LibraryMaintenanceService {
 
                 var resolvedVideo = resolve(video.localFilePath)
                 if resolvedVideo == nil, let channel {
-                    // Title changed between attempts → different slug, same
-                    // 8-char id suffix. Look for "*-<prefix>.mp4" in the folder.
+                    // Title changed between attempts (old naming) or the file
+                    // was renamed: same 8-char id suffix. Only a FINAL media
+                    // file qualifies (`x-<uuid8>.mp4`), never `.temp.mp4`,
+                    // `.fNNN.mp4` or `.part`; with several candidates the
+                    // largest wins, then the name, so the pick is stable.
                     let dir = channel.videosPath(rootFolder: root)
-                    let suffix = "-" + String(video.id.uuidString.prefix(8))
+                    let uuid8 = OutputNaming.uuid8(of: video.id)
                     if let names = try? fm.contentsOfDirectory(atPath: dir) {
-                        if let match = names.first(where: { name in
-                            let base = (name as NSString).deletingPathExtension
-                            let ext = (name as NSString).pathExtension.lowercased()
-                            return base.hasSuffix(suffix) && libraryVideoExtensions.contains(ext)
-                        }) {
-                            resolvedVideo = (dir as NSString).appendingPathComponent(match)
+                        let candidates = names
+                            .filter { OutputNaming.isFinalFile(fileName: $0, uuid8: uuid8, extensions: libraryVideoExtensions) }
+                            .map { name -> (name: String, size: Int64) in
+                                let full = (dir as NSString).appendingPathComponent(name)
+                                let size = ((try? fm.attributesOfItem(atPath: full))?[.size] as? NSNumber)?.int64Value ?? 0
+                                return (name, size)
+                            }
+                            .filter { LibraryPaths.fileKind(atPath: (dir as NSString).appendingPathComponent($0.name)) == .regularFile }
+                            .sorted { $0.size != $1.size ? $0.size > $1.size : $0.name < $1.name }
+                        if let match = candidates.first {
+                            resolvedVideo = (dir as NSString).appendingPathComponent(match.name)
                         }
                     }
                 }
@@ -471,7 +565,17 @@ final class LibraryMaintenanceService {
         }
 
         // Orphans + partial files inside each channel folder.
-        let livePrefixes = Set(liveDownloadIds.map { "-" + String($0.uuidString.prefix(8)) })
+        //
+        // Files that belong to a video that is NOT ready (queued, paused,
+        // downloading, failed) are never strays: its reserved `.part`,
+        // `.temp.mp4`, `.fNNN.*` fragments and thumbnail are exactly what a
+        // resumed download needs. Live downloads are covered by the same rule.
+        var protectedKeys = Set(liveDownloadIds.map { OutputNaming.uuid8(of: $0).uppercased() })
+        for (_, videos) in videosByChannel {
+            for video in videos where video.downloadState != .ready {
+                protectedKeys.insert(OutputNaming.uuid8(of: video.id).uppercased())
+            }
+        }
         for channel in channels {
             for dir in [channel.videosPath(rootFolder: root), channel.thumbnailsPath(rootFolder: root)] {
                 guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
@@ -481,16 +585,11 @@ final class LibraryMaintenanceService {
                     guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
                     let normalized = LibraryPaths.normalize(full)
                     if referenced.contains(normalized) { continue }
-                    let ext = (name as NSString).pathExtension.lowercased()
-                    let isPartial = libraryPartialExtensions.contains(ext) || name.contains(".part")
-                    if isPartial {
-                        // A .part belonging to a download that's running right now is expected.
-                        let base = (name as NSString).deletingPathExtension
-                        if livePrefixes.contains(where: { base.contains($0) }) { continue }
+                    if let key = uuid8Key(ofFileName: name), protectedKeys.contains(key) { continue }
+                    if isPartialArtifact(fileName: name) {
                         outcome.partialFiles += 1
                     } else {
-                        // Files for queued/error videos are referenced above; anything
-                        // else nobody knows about.
+                        // Anything else nobody knows about.
                         outcome.orphanFiles += 1
                         let size = (try? fm.attributesOfItem(atPath: full)[.size] as? Int64) ?? 0
                         outcome.orphanBytes += size
@@ -500,6 +599,30 @@ final class LibraryMaintenanceService {
         }
 
         return outcome
+    }
+
+    // MARK: - File-name rules (pure)
+
+    /// yt-dlp / ffmpeg leftovers: `.part`, `.ytdl`, `.tmp`, `<base>.temp.mp4`
+    /// and per-format fragments such as `<base>.f137.mp4`.
+    nonisolated static func isPartialArtifact(fileName: String) -> Bool {
+        let lower = fileName.lowercased()
+        if libraryPartialExtensions.contains((lower as NSString).pathExtension) { return true }
+        if lower.contains(".part") { return true }
+        let rest = lower.dropFirst(OutputNaming.stem(of: lower).count)   // ".temp.mp4", ".f137.mp4", ".mp4"
+        if rest == ".temp" || rest.hasPrefix(".temp.") { return true }
+        if rest.hasPrefix(".f"), let next = rest.dropFirst(2).first, next.isNumber { return true }
+        return false
+    }
+
+    /// The `<uuid8>` (upper case) a download file name ends its base with, or
+    /// nil for names that do not follow `<base>-<uuid8>.<ext>`.
+    nonisolated static func uuid8Key(ofFileName name: String) -> String? {
+        let stem = OutputNaming.stem(of: name)
+        guard stem.count > 9 else { return nil }
+        let tail = stem.suffix(9)           // "-ABCD1234"
+        guard tail.first == "-" else { return nil }
+        return String(tail.dropFirst()).uppercased()
     }
 
     // MARK: - Relocation
@@ -569,6 +692,11 @@ final class LibraryMaintenanceService {
             result.message = LibraryMaintenanceError.busy.localizedDescription
             return result
         }
+        // Heavy file I/O: never start while someone is watching (class B).
+        guard !appState.downloadGate.isWatching else {
+            result.message = "Library changes can't start while a video is playing. Close the player and try again."
+            return result
+        }
         isRelocating = true
         defer { isRelocating = false }
 
@@ -607,14 +735,19 @@ final class LibraryMaintenanceService {
             }
         }
 
-        // Stop in-flight downloads; they resume against the new root below.
-        appState.downloadService.cancelAll()
+        // Stop in-flight downloads (progress and `.part` files are kept, nothing
+        // is marked failed); they resume against the new root below. EVERY exit
+        // after this point must lift the hold again: `resumePendingDownloads()`
+        // on the normal path, `resumeAfterSuspend()` on the early return.
+        appState.downloadService.suspendAll(reason: "relocation")
+        await waitForDownloadsToStop(appState)
 
         do {
             try await DatabaseService.shared.backupDatabase(label: "pre-relocate-\(mode.rawValue)")
         } catch {
             AppLogger.error("Relocation: database backup failed — \(error.localizedDescription)")
             result.message = "Could not back up the library database: \(error.localizedDescription)"
+            await appState.downloadService.resumeAfterSuspend()
             return result
         }
 
@@ -627,10 +760,13 @@ final class LibraryMaintenanceService {
                 onRelocationProgress?(done, total, name)
                 let src = channel.folderPath(rootFolder: oldRoot)
                 let dst = channel.folderPath(rootFolder: newRoot)
-                let moveError = await Task.detached(priority: .userInitiated) { () -> String? in
+                let outcome = await Task.detached(priority: .userInitiated) { () -> MergeOutcome in
                     Self.moveChannelFolder(from: src, to: dst)
                 }.value
-                if let moveError {
+                for conflict in outcome.conflicts where result.conflicts.count < 20 {
+                    result.conflicts.append("\(name)/\(conflict)")
+                }
+                if let moveError = outcome.error {
                     AppLogger.error("Relocation: failed to move \(name): \(moveError)")
                     result.failedChannels.append(name)
                 } else {
@@ -675,6 +811,9 @@ final class LibraryMaintenanceService {
             result.message = result.ok
                 ? "Moved \(result.movedChannels) channel folder(s) to \(newRoot)."
                 : "Moved \(result.movedChannels) channel folder(s); \(result.failedChannels.count) could not be moved and still live in the previous folder."
+            if !result.conflicts.isEmpty {
+                result.message += " \(result.conflicts.count) file(s) existed in both folders with different contents; both copies were kept."
+            }
         case .adopt:
             result.ok = true
             result.message = "Library now points at \(newRoot). \(result.rewrittenPaths) file path(s) updated."
@@ -686,32 +825,147 @@ final class LibraryMaintenanceService {
         return result
     }
 
-    /// Moves `src` → `dst`, merging into `dst` if it already exists.
-    /// Returns an error description, or nil on success.
-    private nonisolated static func moveChannelFolder(from src: String, to dst: String) -> String? {
+    /// `suspendAll` is non-blocking: the download Tasks unwind afterwards. Folders
+    /// must not be moved under a still-running yt-dlp, so wait (bounded) until
+    /// no queue item holds a slot any more.
+    private func waitForDownloadsToStop(_ appState: AppState) async {
+        for _ in 0..<100 where appState.downloadQueue.contains(where: { $0.state == .active }) {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    // MARK: - Relocation merge (F11, L13)
+
+    /// What to do with a source file whose destination already exists.
+    enum MergeAction: Equatable, Sendable {
+        /// The destination is a verified copy: the source duplicate may go.
+        case removeSource
+        /// Not provably the same: keep both, report it.
+        case keepBoth
+    }
+
+    /// Pure decision. The source is a copy the user may have no other copy
+    /// of, so it is dropped ONLY when the destination is
+    ///   • verified identical (`contentsIdentical`: same size and, above 1 MB,
+    ///     equal first and last 64 KB; smaller files are compared whole), or
+    ///   • a valid media file (`MediaValidator`) that is at least as big as
+    ///     the source (a header-only check cannot see a truncated tail, but a
+    ///     truncated copy is always smaller).
+    /// Anything else, including "could not read one of them", keeps both.
+    nonisolated static func mergeAction(sourceSize: Int64, destinationSize: Int64,
+                                        contentsIdentical: Bool,
+                                        destinationValid: Bool) -> MergeAction {
+        if sourceSize == destinationSize && contentsIdentical { return .removeSource }
+        if destinationValid && destinationSize >= sourceSize && destinationSize > 0 { return .removeSource }
+        return .keepBoth
+    }
+
+    /// Same size and equal content: whole file up to 1 MB, otherwise the
+    /// first and last 64 KB. False on any read error.
+    nonisolated static func filesLookIdentical(_ a: String, _ b: String) -> Bool {
         let fm = FileManager.default
-        guard SettingsService.isDirectory(atPath: src) else { return nil }   // nothing to move
+        guard let sa = (try? fm.attributesOfItem(atPath: a))?[.size] as? NSNumber,
+              let sb = (try? fm.attributesOfItem(atPath: b))?[.size] as? NSNumber,
+              sa.int64Value == sb.int64Value else { return false }
+        let size = sa.int64Value
+        guard let fa = FileHandle(forReadingAtPath: a), let fb = FileHandle(forReadingAtPath: b) else { return false }
+        defer { try? fa.close(); try? fb.close() }
+        let chunk = 64 * 1024
+        do {
+            if size <= 1_048_576 {
+                return try fa.readToEnd() == fb.readToEnd()
+            }
+            if try fa.read(upToCount: chunk) != fb.read(upToCount: chunk) { return false }
+            let tailOffset = UInt64(size) - UInt64(chunk)
+            try fa.seek(toOffset: tailOffset)
+            try fb.seek(toOffset: tailOffset)
+            return try fa.read(upToCount: chunk) == fb.read(upToCount: chunk)
+        } catch {
+            return false
+        }
+    }
+
+    /// ffprobe + `MediaValidator` on a file, synchronously (used on a
+    /// background thread by the merge). False when ffprobe is missing,
+    /// fails or times out: the answer is "not proven valid".
+    nonisolated static func fileValidatesAsMedia(_ path: String) -> Bool {
+        guard let ffprobe = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffprobe)
+        process.arguments = MediaValidator.ffprobeArguments(for: path)
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.qualityOfService = .background
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        do { try ShellRunner.launch(process) } catch { return false }
+        let watchdog = DispatchWorkItem { if process.isRunning { ShellRunner.terminateTree(process) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: watchdog)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+        guard process.terminationStatus == 0 else { return false }
+        return MediaValidator.evaluate(ffprobeOutput: data, expectedDuration: nil, mode: .video).isValid
+    }
+
+    struct MergeOutcome: Sendable {
+        var error: String?
+        /// Relative paths kept in both places because they differ.
+        var conflicts: [String] = []
+    }
+
+    /// Moves `src` → `dst`, merging into `dst` if it already exists.
+    /// A source file is deleted only after `mergeAction` proves the
+    /// destination holds the same data; files that differ stay in the source
+    /// tree (which is then not removed) and are reported as conflicts.
+    nonisolated static func moveChannelFolder(
+        from src: String, to dst: String,
+        destinationValidator: (String) -> Bool = LibraryMaintenanceService.fileValidatesAsMedia
+    ) -> MergeOutcome {
+        let fm = FileManager.default
+        var outcome = MergeOutcome()
+        guard SettingsService.isDirectory(atPath: src) else { return outcome }   // nothing to move
         do {
             if !fm.fileExists(atPath: dst) {
                 try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
                 try fm.moveItem(atPath: src, toPath: dst)
-                return nil
+                return outcome
             }
             // Merge: walk src recursively, move each file that isn't already present.
-            guard let enumerator = fm.enumerator(atPath: src) else { return "Cannot enumerate \(src)" }
+            guard let enumerator = fm.enumerator(atPath: src) else {
+                outcome.error = "Cannot enumerate \(src)"
+                return outcome
+            }
             var failures: [String] = []
+            var directories: [String] = []
             while let rel = enumerator.nextObject() as? String {
                 let from = (src as NSString).appendingPathComponent(rel)
                 let to = (dst as NSString).appendingPathComponent(rel)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: from, isDirectory: &isDir) else { continue }
-                if isDir.boolValue {
+                switch LibraryPaths.fileKind(atPath: from) {
+                case .directory:
                     try? fm.createDirectory(atPath: to, withIntermediateDirectories: true)
+                    directories.append(from)
                     continue
+                case .missing:
+                    continue
+                default:
+                    break
                 }
                 if fm.fileExists(atPath: to) {
-                    // Same file already there — drop the duplicate source.
-                    try? fm.removeItem(atPath: from)
+                    let srcSize = ((try? fm.attributesOfItem(atPath: from))?[.size] as? NSNumber)?.int64Value ?? 0
+                    let dstSize = ((try? fm.attributesOfItem(atPath: to))?[.size] as? NSNumber)?.int64Value ?? -1
+                    let identical = filesLookIdentical(from, to)
+                    // Only run ffprobe when it can change the answer.
+                    let valid = (!identical && dstSize >= srcSize && dstSize > 0) ? destinationValidator(to) : false
+                    switch mergeAction(sourceSize: srcSize, destinationSize: dstSize,
+                                       contentsIdentical: identical, destinationValid: valid) {
+                    case .removeSource:
+                        try? fm.removeItem(atPath: from)
+                    case .keepBoth:
+                        AppLogger.error("Relocation: \(rel) exists in both folders with different contents; keeping both")
+                        outcome.conflicts.append(rel)
+                    }
                     continue
                 }
                 do {
@@ -722,14 +976,29 @@ final class LibraryMaintenanceService {
                 }
             }
             if failures.isEmpty {
-                // Remove the now-empty source tree (ignore failure — leftovers are harmless).
-                try? fm.removeItem(atPath: src)
-                return nil
+                // Remove only what is now EMPTY (deepest first). A tree that
+                // still holds a conflicting source file stays as it is.
+                for dir in directories.sorted(by: { $0.count > $1.count }) { removeIfEmpty(dir) }
+                removeIfEmpty(src)
+                return outcome
             }
-            return failures.prefix(3).joined(separator: "; ")
+            outcome.error = failures.prefix(3).joined(separator: "; ")
+            return outcome
         } catch {
-            return error.localizedDescription
+            outcome.error = error.localizedDescription
+            return outcome
         }
+    }
+
+    /// Removes a directory only when it is empty (or holds just `.DS_Store`).
+    private nonisolated static func removeIfEmpty(_ dir: String) {
+        let fm = FileManager.default
+        guard var names = try? fm.contentsOfDirectory(atPath: dir) else { return }
+        if names == [".DS_Store"] {
+            try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(".DS_Store"))
+            names = []
+        }
+        if names.isEmpty { try? fm.removeItem(atPath: dir) }
     }
 
     private nonisolated static func sameVolume(_ a: String, _ b: String) -> Bool {
@@ -761,30 +1030,57 @@ final class LibraryMaintenanceService {
 
     // MARK: - Deletion helpers
 
-    /// Removes a video's file, thumbnail and any yt-dlp leftovers (.part,
-    /// .ytdl, sibling thumbnails) from disk. Runs off the main actor.
-    nonisolated static func deleteFiles(for video: Video, channel: Channel?, rootFolder: String?) async {
-        let paths = [video.localFilePath, video.thumbnailPath].filter { !$0.isEmpty }
-        let suffix = "-" + String(video.id.uuidString.prefix(8))
-        let videosDir: String? = {
-            guard let channel, let root = rootFolder, !root.isEmpty else { return nil }
-            return channel.videosPath(rootFolder: root)
+    /// Removes a video's file, thumbnail and any yt-dlp leftovers (`.part`,
+    /// `.ytdl`, `.temp.mp4`, `.fNNN.*`, sibling thumbnails) from disk. Runs off
+    /// the main actor.
+    ///
+    /// Containment (SEC-03): every path must pass `LibraryPaths.isSafeToDelete`
+    /// against the library roots (`rootFolder` plus `knownRoots`): strictly
+    /// inside a root, a regular file (no directory, no symlink), and no
+    /// symlinked parent that escapes the root. Leftovers are matched by the
+    /// shared suffix rule (`OutputNaming.belongsToVideo`: the base name ENDS in
+    /// `-<uuid8>`), never "contains", so another video's file is never hit.
+    /// With no known root nothing is deleted.
+    nonisolated static func deleteFiles(
+        for video: Video, channel: Channel?, rootFolder: String?, knownRoots: [String] = []
+    ) async {
+        var collected = knownRoots.filter { !$0.isEmpty }
+        if let rootFolder, !rootFolder.isEmpty, !collected.contains(rootFolder) { collected.append(rootFolder) }
+        let roots = collected
+        guard !roots.isEmpty else {
+            AppLogger.error("deleteFiles: no library root known, leaving files of \(video.title) alone")
+            return
+        }
+        let storedPaths = [video.localFilePath, video.thumbnailPath].filter { !$0.isEmpty }
+        let uuid8 = OutputNaming.uuid8(of: video.id)
+        let leftoverDirs: [String] = {
+            guard let channel else { return [] }
+            return Self.uniqueRoots(roots).flatMap { [channel.videosPath(rootFolder: $0), channel.thumbnailsPath(rootFolder: $0)] }
         }()
         await Task.detached(priority: .utility) {
             let fm = FileManager.default
-            for p in paths where fm.fileExists(atPath: p) {
+            for p in storedPaths {
+                guard LibraryPaths.isSafeToDelete(path: p, roots: roots) else {
+                    if fm.fileExists(atPath: p) { AppLogger.error("deleteFiles: refusing to delete \(p) (outside the library or not a regular file)") }
+                    continue
+                }
                 Self.remove(p)
             }
-            guard let dir = videosDir, let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
-            for name in names {
-                let base = (name as NSString).deletingPathExtension
-                // Matches "<slug>-<prefix>.mp4", "<slug>-<prefix>.mp4.part",
-                // "<slug>-<prefix>.webp", … but never another video's files.
-                guard base.contains(suffix) || name.contains(suffix + ".") else { continue }
-                Self.remove((dir as NSString).appendingPathComponent(name))
+            for dir in leftoverDirs {
+                guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+                for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: uuid8) {
+                    let full = (dir as NSString).appendingPathComponent(name)
+                    guard LibraryPaths.isSafeToDelete(path: full, roots: roots) else { continue }
+                    Self.remove(full)
+                }
             }
         }.value
         AppLogger.info("Deleted files for video \(video.title)")
+    }
+
+    private nonisolated static func uniqueRoots(_ roots: [String]) -> [String] {
+        var seen = Set<String>()
+        return roots.filter { seen.insert(LibraryPaths.normalize($0)).inserted }
     }
 
     /// Moves a channel's whole folder to the Trash (falling back to a

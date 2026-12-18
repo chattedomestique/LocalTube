@@ -12,16 +12,72 @@ struct ResolvedChannel: Sendable {
 enum ChannelResolverService {
     private static let cap = 200
 
-    /// Resolves a YouTube channel URL to its channel ID and display name.
-    static func resolve(youtubeURL: String) async throws -> ResolvedChannel {
-        let ytDlp = await findYtDlp()
-        let json = try await ShellRunner.run(ytDlp, args: [
+    // MARK: - URL guard + argument builders (SEC-05)
+    //
+    // The three functions below take a caller-supplied string as yt-dlp's
+    // final operand. It must be an https youtube URL, and every argv gets
+    // `--ignore-config` first and `--` before the URL, so nothing the caller
+    // typed can be parsed as an option (`--exec`, `--proxy`, ...).
+
+    private static let youtubeHosts: Set<String> = [
+        "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
+    ]
+
+    /// True for `https://<youtube host>/...` and nothing else.
+    static func isYouTubeHTTPSURL(_ string: String) -> Bool {
+        guard string == string.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: string),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return youtubeHosts.contains(host)
+    }
+
+    static func resolveArguments(youtubeURL: String) throws -> [String] {
+        guard isYouTubeHTTPSURL(youtubeURL) else { throw ChannelResolverError.invalidURL }
+        return [
+            "--ignore-config",
             "--dump-single-json",
             "--flat-playlist",
             "--playlist-items", "1",
             "--no-warnings",
-            youtubeURL
-        ])
+            "--socket-timeout", "30",
+            "--",
+            youtubeURL,
+        ]
+    }
+
+    static func videoURLsArguments(channelURL: String, cap: Int) throws -> [String] {
+        guard isYouTubeHTTPSURL(channelURL) else { throw ChannelResolverError.invalidURL }
+        return [
+            "--ignore-config",
+            "--flat-playlist",
+            "--print", "url",
+            "--no-warnings",
+            "--socket-timeout", "30",
+            "--playlist-end", "\(cap)",
+            "--",
+            channelURL,
+        ]
+    }
+
+    static func channelIdArguments(videoURL: String) throws -> [String] {
+        guard isYouTubeHTTPSURL(videoURL) else { throw ChannelResolverError.invalidURL }
+        return [
+            "--ignore-config",
+            "--print", "channel_id",
+            "--no-warnings",
+            "--skip-download",
+            "--socket-timeout", "30",
+            "--",
+            videoURL,
+        ]
+    }
+
+    /// Resolves a YouTube channel URL to its channel ID and display name.
+    static func resolve(youtubeURL: String) async throws -> ResolvedChannel {
+        let arguments = try resolveArguments(youtubeURL: youtubeURL)
+        let ytDlp = await findYtDlp()
+        let json = try await ShellRunner.run(ytDlp, args: arguments, background: true)
         guard let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
@@ -61,13 +117,16 @@ enum ChannelResolverService {
         // streaming callback (which runs on a background thread).
         let collector = URLCollector()
 
-        return ShellRunner.stream(ytDlpPath, args: [
-            "--flat-playlist",
-            "--print", "url",
-            "--no-warnings",
-            "--playlist-end", "\(cap)",
-            channelURL
-        ]) { line in
+        guard let arguments = try? videoURLsArguments(channelURL: channelURL, cap: cap) else {
+            // Not a youtube https URL: fail without ever handing it to
+            // yt-dlp. A trivial real process keeps the return type honest
+            // (callers may `terminate()` the Process they get back).
+            return ShellRunner.stream("/usr/bin/true", args: [], onLine: { _ in }) { _ in
+                onCompletion(.failure(ChannelResolverError.invalidURL))
+            }
+        }
+
+        return ShellRunner.stream(ytDlpPath, args: arguments, background: true) { line in
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.hasPrefix("http") else { return }
             let count = collector.append(trimmed)
@@ -83,13 +142,9 @@ enum ChannelResolverService {
 
     /// Extracts the YouTube channel ID from a video URL.
     static func extractChannelId(fromVideoURL url: String) async throws -> String {
+        let arguments = try channelIdArguments(videoURL: url)
         let ytDlp = await findYtDlp()
-        return try await ShellRunner.run(ytDlp, args: [
-            "--print", "channel_id",
-            "--no-warnings",
-            "--skip-download",
-            url
-        ])
+        return try await ShellRunner.run(ytDlp, args: arguments, background: true)
     }
 
     // MARK: - Private
@@ -128,6 +183,7 @@ enum ChannelResolverError: Error, LocalizedError {
     case notAChannel
     case fetchFailed(Int32)
     case wrongChannel
+    case invalidURL
 
     var errorDescription: String? {
         switch self {
@@ -135,6 +191,7 @@ enum ChannelResolverError: Error, LocalizedError {
         case .notAChannel: return "URL doesn't appear to be a YouTube channel"
         case .fetchFailed(let c): return "yt-dlp exited with code \(c)"
         case .wrongChannel: return "This video doesn't belong to the selected channel"
+        case .invalidURL: return "Only https://youtube.com links can be used here"
         }
     }
 }

@@ -62,7 +62,7 @@ enum ViewerDestination: Hashable {
 final class AppState {
     // MARK: - Library
 
-    let library = LibraryStore()
+    let library: LibraryStore
 
     // MARK: - Navigation
 
@@ -112,7 +112,20 @@ final class AppState {
 
     // MARK: - Dependencies
 
-    var dependencyStatus = DependencyStatus()
+    /// Assigning a status means a dependency check ran: the gate is told too
+    /// (old call sites that assign after `dependencyService.checkAll()` keep
+    /// working; new code uses `applyDependencyStatus(_:checked:)`).
+    var dependencyStatus = DependencyStatus() {
+        didSet {
+            guard !applyingDependencyStatus else { return }
+            dependenciesChecked = true
+            downloadGate.setDependencies(dependencyStatus.gateHealth(checked: true))
+        }
+    }
+    @ObservationIgnored private var applyingDependencyStatus = false
+    /// False until a dependency check has actually run. Unchecked is "unknown"
+    /// to the gate and never blocks downloads (SD-10).
+    private(set) var dependenciesChecked = false
 
     // MARK: - Editor State
 
@@ -129,9 +142,29 @@ final class AppState {
     /// Channel IDs currently being synced; observed by the bridge to show/hide indicators.
     var syncingChannelIds: Set<UUID> = []
 
+    /// Set by `verify()` when too many files looked missing to be believed
+    /// (volume swap): `requeueMissingAndFailed` then leaves ready videos alone
+    /// until a later verify finds a plausible count again (L12).
+    var missingRequeueHeld = false
+
+    /// Why an automatic sync was postponed because a video was being watched;
+    /// replayed by `resumeDeferredWork()` (AC-1, PL-07).
+    private(set) var deferredAutoSyncReason: String?
+    @ObservationIgnored private var autoSyncRunning = false
+    /// What the most recent sync did (log / diagnostics / tests).
+    private(set) var lastSyncPlanSummary: String?
+
+    // Test seams: the real implementations spawn yt-dlp.
+    @ObservationIgnored var channelListFetcher: (@Sendable (_ youtubeChannelId: String, _ limit: Int?, _ timeout: TimeInterval) async throws -> [ChannelSyncEntry])?
+    @ObservationIgnored var bannerFetcher: (@Sendable (_ youtubeChannelId: String, _ folderName: String, _ root: String) async -> String?)?
+    @ObservationIgnored private var cachedVolumeName: (root: String, name: String)?
+
     // MARK: - Services (held here for lifecycle)
 
     let dependencyService = DependencyService()
+    /// The single authority for "may we download right now?" (PLAN §3.1).
+    /// `setup()` wires its verdict changes to the download service.
+    let downloadGate: DownloadGate
     var downloadService = DownloadService()
     let maintenance = LibraryMaintenanceService()
 
@@ -156,13 +189,29 @@ final class AppState {
 
     // MARK: - Init
 
-    init() {}
+    /// `library` and `downloadGate` are injectable so tests can use a temp
+    /// database store and a fake clock; the app uses the defaults.
+    init(library: LibraryStore? = nil, downloadGate: DownloadGate? = nil) {
+        self.library = library ?? LibraryStore()
+        self.downloadGate = downloadGate ?? DownloadGate()
+    }
 
     // MARK: - Library Loading
 
     func setup() {
         downloadService.appState = self
         maintenance.appState = self
+        // Every verdict change reaches the engine: open → resume, anything
+        // else → suspend (synchronously, before the caller's next statement).
+        downloadGate.onStateChange = { [weak self] old, new in
+            guard let self else { return }
+            self.downloadService.gateStateDidChange(from: old, to: new)
+            // Watching just ended (player closed and the grace is over):
+            // replay what was postponed (sync, thumbnails).
+            if case .pausedWatching = old, !self.downloadGate.isWatching {
+                self.resumeDeferredWork()
+            }
+        }
         library.undoManager = undoManager
     }
 
@@ -187,6 +236,9 @@ final class AppState {
             AppLogger.info("Library folder availability changed: \(available)")
         }
         libraryFolderAvailable = available
+        // The gate pauses downloads (and kills running ones) while the folder
+        // is gone and reopens when it returns.
+        downloadGate.setLibraryAvailable(available)
         return available
     }
 
@@ -316,15 +368,21 @@ final class AppState {
     func addVideo(_ video: Video)               { library.addVideo(video) }
 
     /// Removes a video from the library and deletes its file, thumbnail
-    /// and any partial download from disk.
+    /// and any partial download from disk. On a source channel the deletion
+    /// is remembered (exclusion) so the next sync does not bring it back (D10).
     func removeVideo(id: UUID) {
         guard let video = videoById(id) else { return }
         downloadService.cancelDownloads(forVideoIds: [id])
         let channel = channelById(video.channelId)
         let root = settings.downloadFolderPath
+        let knownRoots = settings.knownLibraryRoots
+        if channel?.type == .source {
+            library.excludeVideo(video)
+        }
         library.removeVideo(id: id)
         Task {
-            await LibraryMaintenanceService.deleteFiles(for: video, channel: channel, rootFolder: root)
+            await LibraryMaintenanceService.deleteFiles(
+                for: video, channel: channel, rootFolder: root, knownRoots: knownRoots)
         }
     }
     func updateVideo(_ video: Video)            { library.updateVideo(video) }
@@ -342,13 +400,12 @@ final class AppState {
     /// puts it back in the download queue. Returns the updated video.
     @discardableResult
     func markVideoMissing(_ video: Video) async -> Video? {
-        guard var v = videoById(video.id), let channel = channelById(v.channelId) else { return nil }
+        guard let v = videoById(video.id), let channel = channelById(v.channelId) else { return nil }
         AppLogger.info("Video file missing, re-queueing: \(v.title)")
-        v.downloadState = .queued
-        v.downloadProgress = 0
-        v.downloadError = nil
-        updateVideoAndPersist(v, context: "mark missing")
-        await downloadService.enqueue(video: v, channel: channel)
+        // Column-scoped, ordered write on the CURRENT stored copy.
+        guard library.persistDownloadQueued(id: v.id, keepProgress: false),
+              let queued = videoById(v.id) else { return nil }
+        await downloadService.enqueue(video: queued, channel: channel)
         return videoById(v.id)
     }
 
@@ -411,10 +468,20 @@ final class AppState {
 
     /// Fetches the latest video list for a YouTube source channel and adds any
     /// new videos to the library. Also re-queues videos whose file has gone
-    /// missing or whose last download failed, and fetches the channel banner
-    /// on first sync. Errors are caught and stored on Channel.lastSyncError
-    /// so the UI can surface them — they no longer silently disappear into
-    /// the log.
+    /// missing or whose last download failed (when their retry policy says it
+    /// is due), and fetches the channel banner on first sync. Errors are
+    /// caught and stored on Channel.lastSyncError so the UI can surface them.
+    ///
+    /// Class B work: allowed at any hour (this is the manual "check for new
+    /// videos"), but the yt-dlp listing runs at background priority and the
+    /// banner is skipped while a video is being watched. Automatic syncs go
+    /// through `autoSyncSourceChannels`, which does not even start then.
+    ///
+    /// The whole listing is applied in ONE pass: duplicate ids, invalid ids,
+    /// live/upcoming entries and ids the admin deleted (exclusions) are
+    /// dropped by `SyncPlanner`, every remaining video is built once, written
+    /// to the database in ONE transaction (`library.addVideos`) and handed to
+    /// the download service in ONE bulk enqueue (PS-08, L15).
     func syncChannel(_ channel: Channel) async {
         guard let ytId = channel.youtubeChannelId, !ytId.isEmpty else { return }
         guard !syncingChannelIds.contains(channel.id) else {
@@ -430,131 +497,175 @@ final class AppState {
             NotificationCenter.default.post(name: .channelSyncStateChanged, object: nil)
         }
 
+        // A channel with no videos is listed from scratch: allow it far longer.
+        let isFirstSync = videosForChannel(channel.id).isEmpty
+        let timeout = isFirstSync ? ChannelSyncService.firstSyncTimeout : ChannelSyncService.defaultTimeout
+
         // Fetch video list from YouTube — store the failure reason on the
         // channel so the UI shows a banner instead of silently doing nothing.
         let entries: [ChannelSyncEntry]
         do {
-            entries = try await ChannelSyncService.fetchVideoList(youtubeChannelId: ytId)
+            if let fetch = channelListFetcher {
+                entries = try await fetch(ytId, nil, timeout)
+            } else {
+                entries = try await ChannelSyncService.fetchVideoList(youtubeChannelId: ytId, limit: nil, timeout: timeout)
+            }
         } catch {
             let msg = error.localizedDescription
             AppLogger.error("ChannelSyncService: \(msg)")
-            if var ch = channels.first(where: { $0.id == channel.id }) {
-                ch.lastSyncError = msg
-                updateChannel(ch)
-                let snapshot = ch
-                await persist("syncChannel error") {
-                    try await DatabaseService.shared.updateChannelSyncState(
-                        id: snapshot.id, lastSyncedAt: snapshot.lastSyncedAt, lastSyncError: msg
-                    )
+            if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
+                channels[idx].lastSyncError = msg
+                let id = channel.id
+                let syncedAt = channels[idx].lastSyncedAt
+                library.persistOrdered("syncChannel error") { database in
+                    try await database.updateChannelSyncState(id: id, lastSyncedAt: syncedAt, lastSyncError: msg)
                 }
             }
             return
         }
 
         // The channel may have been deleted while yt-dlp was running.
-        guard channelById(channel.id) != nil else { return }
+        guard let idx = channels.firstIndex(where: { $0.id == channel.id }) else { return }
 
-        // Success — clear any prior error and stamp lastSyncedAt.
-        if var ch = channels.first(where: { $0.id == channel.id }) {
-            let now = Date()
-            ch.lastSyncedAt = now
-            ch.lastSyncError = nil
-            updateChannel(ch)
-            let channelId = ch.id
-            await persist("syncChannel success") {
-                try await DatabaseService.shared.updateChannelSyncState(
-                    id: channelId, lastSyncedAt: now, lastSyncError: nil
-                )
-            }
+        // Success — clear any prior error and stamp lastSyncedAt. Direct field
+        // write (no undo entry) + ordered column-scoped persist.
+        let now = Date()
+        channels[idx].lastSyncedAt = now
+        channels[idx].lastSyncError = nil
+        let channelId = channel.id
+        library.persistOrdered("syncChannel success") { database in
+            try await database.updateChannelSyncState(id: channelId, lastSyncedAt: now, lastSyncError: nil)
         }
 
         // ── New uploads ─────────────────────────────────────────────────
-        let existingSet = Set(videosForChannel(channel.id).map { $0.youtubeVideoId })
-        var nextSortOrder = (videos[channel.id]?.map { $0.sortOrder }.max() ?? -1) + 1
-        var added = 0
-        for entry in entries {
-            guard !existingSet.contains(entry.videoId) else { continue }
-            let video = Video(
-                channelId: channel.id,
-                youtubeVideoId: entry.videoId,
-                title: entry.title,
-                durationSeconds: entry.durationSeconds ?? 0,
-                downloadState: .queued,
-                sortOrder: nextSortOrder
-            )
-            nextSortOrder += 1
-            added += 1
-            addVideo(video)
-            await downloadService.enqueue(video: video, channel: channel)
+        let current = videosForChannel(channel.id)
+        let plan = SyncPlanner.plan(
+            entries: entries,
+            channelId: channel.id,
+            existingYoutubeIds: Set(current.map { $0.youtubeVideoId }),
+            isExcluded: { [library] id in library.isExcluded(channelId: channelId, youtubeVideoId: id) },
+            startingSortOrder: (current.map { $0.sortOrder }.max() ?? -1) + 1
+        )
+        lastSyncPlanSummary = plan.summary
+        if !plan.newVideos.isEmpty {
+            library.addVideos(plan.newVideos)
+            if let fresh = channelById(channel.id) {
+                await downloadService.enqueue(videos: plan.newVideos, channel: fresh)
+            }
         }
 
         // ── Missing files + failed downloads ────────────────────────────
         // (a) A ready video whose file is gone from disk goes back in the
-        //     queue. (b) A video whose last download errored gets another
-        //     attempt — transient network failures shouldn't need a
-        //     per-video Retry click.
-        let requeued = await requeueMissingAndFailed(in: channel)
-        if added > 0 || requeued > 0 {
-            AppLogger.info("Sync \(channel.displayName): \(added) new, \(requeued) re-queued (missing/failed)")
-        }
+        //     queue (unless the whole library looks missing). (b) A failed
+        //     video is retried only when its failure kind, attempt count and
+        //     next-attempt time say so — never blindly.
+        let requeued = await requeueMissingAndFailed(in: channelById(channel.id) ?? channel)
+        AppLogger.info("Sync \(channel.displayName): \(plan.summary), \(requeued) re-queued (missing/failed)")
 
-        // Fetch banner if not already present
-        if channel.bannerPath.isEmpty, let rootFolder = settings.downloadFolderPath, !rootFolder.isEmpty {
-            if let bannerPath = await ChannelBannerService.fetchAndDownload(
-                youtubeChannelId: ytId,
-                sanitizedFolderName: channel.sanitizedFolderName,
-                rootFolder: rootFolder
-            ) {
-                if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
-                    channels[idx].bannerPath = bannerPath
+        // Fetch banner if not already present. Skipped while watching: it is
+        // retried by the next sync (the channel still has no banner).
+        if let fresh = channelById(channel.id), fresh.bannerPath.isEmpty,
+           let rootFolder = settings.downloadFolderPath, !rootFolder.isEmpty {
+            if downloadGate.isWatching {
+                AppLogger.info("Sync \(channel.displayName): banner skipped while watching")
+            } else {
+                let bannerPath: String?
+                if let fetch = bannerFetcher {
+                    bannerPath = await fetch(ytId, fresh.sanitizedFolderName, rootFolder)
+                } else {
+                    bannerPath = await ChannelBannerService.fetchAndDownload(
+                        youtubeChannelId: ytId,
+                        sanitizedFolderName: fresh.sanitizedFolderName,
+                        rootFolder: rootFolder
+                    )
                 }
-                await persist("updateChannelBanner") {
-                    try await DatabaseService.shared.updateChannelBanner(id: channel.id, bannerPath: bannerPath)
+                if let bannerPath, let i = channels.firstIndex(where: { $0.id == channel.id }) {
+                    channels[i].bannerPath = bannerPath
+                    library.persistOrdered("updateChannelBanner") { database in
+                        try await database.updateChannelBanner(id: channelId, bannerPath: bannerPath)
+                    }
+                    NotificationCenter.default.post(name: .channelBannerUpdated, object: nil)
                 }
-                NotificationCenter.default.post(name: .channelBannerUpdated, object: nil)
             }
         }
     }
 
-    /// Re-queues a channel's videos whose file is missing on disk or whose
-    /// last download failed. Returns how many were re-queued.
+    /// Re-queues a channel's videos whose file is missing on disk and, via the
+    /// download service's retry policy, failed videos that are due. Returns
+    /// how many were re-queued.
+    ///
+    ///  * Missing READY files: re-queued with the mass-missing guard — if more
+    ///    than max(5, 25 %) of the channel's ready videos are missing, or the
+    ///    last `verify()` held back (`missingRequeueHeld`), nothing is touched
+    ///    (a swapped volume must not trigger a library-sized re-download).
+    ///  * Failed videos: `downloadService.requeueEligible()`. Parked,
+    ///    permanent-not-yet-due, cancelled and circuit-breaker-held videos are
+    ///    left alone. That call covers the whole library, so the returned
+    ///    count can include videos of other channels that were due.
     @discardableResult
     func requeueMissingAndFailed(in channel: Channel) async -> Int {
         guard libraryFolderAvailable,
               let root = settings.downloadFolderPath,
               SettingsService.isDirectory(atPath: root) else { return 0 }
-        let knownRoots = settings.knownLibraryRoots
-        let current = videosForChannel(channel.id)
-        let readyPaths = current
-            .filter { $0.downloadState == .ready }
-            .map { ($0.id, $0.localFilePath) }
-
-        let missingIds: [UUID] = await Task.detached(priority: .utility) {
-            readyPaths
-                .filter { !LibraryMaintenanceService.fileExists(forStored: $0.1, currentRoot: root, knownRoots: knownRoots) }
-                .map { $0.0 }
-        }.value
-
         var count = 0
-        for id in missingIds {
-            guard let v = videoById(id) else { continue }
-            if await markVideoMissing(v) != nil { count += 1 }
+
+        if !missingRequeueHeld {
+            let knownRoots = settings.knownLibraryRoots
+            let readyPaths = videosForChannel(channel.id)
+                .filter { $0.downloadState == .ready }
+                .map { ($0.id, $0.localFilePath) }
+
+            let missingIds: [UUID] = await Task.detached(priority: .utility) {
+                readyPaths
+                    .filter { !LibraryMaintenanceService.fileExists(forStored: $0.1, currentRoot: root, knownRoots: knownRoots) }
+                    .map { $0.0 }
+            }.value
+
+            if !missingIds.isEmpty {
+                if LibraryMaintenanceService.shouldHoldRequeue(missing: missingIds.count, ready: readyPaths.count) {
+                    AppLogger.error("\(channel.displayName): \(missingIds.count) of \(readyPaths.count) ready files missing — not re-queueing (library volume changed?)")
+                } else {
+                    var requeue: [Video] = []
+                    for id in missingIds {
+                        guard videoById(id) != nil,
+                              library.persistDownloadQueued(id: id, keepProgress: false),
+                              let v = videoById(id) else { continue }
+                        requeue.append(v)
+                    }
+                    if !requeue.isEmpty, let fresh = channelById(channel.id) {
+                        await downloadService.enqueue(videos: requeue, channel: fresh)
+                        count += requeue.count
+                    }
+                }
+            }
         }
-        for video in videosForChannel(channel.id) where video.downloadState == .error {
-            await downloadService.retryDownload(video: video, channel: channel)
-            count += 1
-        }
+
+        count += await downloadService.requeueEligible()
         return count
     }
 
     /// Checks every source channel for newly uploaded videos, one at a time
     /// so we never spawn a burst of yt-dlp processes. Each `syncChannel` adds
     /// just the new videos, enqueues their downloads, and posts
-    /// `.channelSyncStateChanged` so the UI keeps up. Driven on every launch
-    /// and at local midnight (see AppDelegate); `reason` only labels the log.
+    /// `.channelSyncStateChanged` so the UI keeps up. Driven at launch and when
+    /// the download window opens; `reason` labels the log.
+    ///
+    /// NEVER runs while a video is being watched (AC-1): it records why it was
+    /// postponed and `resumeDeferredWork()` replays it when watching ends. The
+    /// check is repeated between channels, so a video started mid-sweep stops
+    /// the sweep after the channel in flight.
     func autoSyncSourceChannels(reason: String) async {
         guard libraryFolderAvailable else {
             AppLogger.info("Auto-sync (\(reason)) skipped: library folder unavailable")
+            return
+        }
+        if downloadGate.isWatching {
+            deferredAutoSyncReason = deferredAutoSyncReason ?? reason
+            AppLogger.info("Auto-sync (\(reason)) deferred: a video is being watched")
+            return
+        }
+        guard !autoSyncRunning else {
+            AppLogger.info("Auto-sync (\(reason)) skipped: a sweep is already running")
             return
         }
         let sources = channels.filter { $0.type == .source && $0.youtubeChannelId?.isEmpty == false }
@@ -562,10 +673,90 @@ final class AppState {
             AppLogger.info("Auto-sync (\(reason)): no source channels")
             return
         }
+        autoSyncRunning = true
+        defer { autoSyncRunning = false }
+        deferredAutoSyncReason = nil
         AppLogger.info("Auto-sync (\(reason)): checking \(sources.count) source channel(s) for new uploads")
         for channel in sources {
-            await syncChannel(channel)
+            if downloadGate.isWatching {
+                deferredAutoSyncReason = reason
+                AppLogger.info("Auto-sync (\(reason)) interrupted: a video is being watched")
+                return
+            }
+            // The channel may have been removed or changed since the snapshot.
+            guard let latest = channelById(channel.id) else { continue }
+            await syncChannel(latest)
         }
+    }
+
+    /// Replays work that was postponed while a video was being watched: the
+    /// auto-sync sweep and thumbnail regeneration. Call it when the player
+    /// closes / the watching grace ends. `setup()` already calls it when the
+    /// gate leaves "watching"; calling it again, or while still watching, is
+    /// harmless (it does nothing).
+    func resumeDeferredWork() {
+        guard !downloadGate.isWatching else { return }
+        maintenance.resumeDeferredWork()
+        if let reason = deferredAutoSyncReason {
+            deferredAutoSyncReason = nil
+            Task { [weak self] in
+                await self?.autoSyncSourceChannels(reason: "after playback — \(reason)")
+            }
+        }
+    }
+
+    // MARK: - Dependencies → gate
+
+    /// Stores the dependency status and tells the gate. `checked == false`
+    /// (no check ran, e.g. `checkDepsOnLaunch` off) is "unknown" to the gate
+    /// and never blocks. Only yt-dlp and ffmpeg can block (see
+    /// `DependencyStatus.gateHealth`).
+    func applyDependencyStatus(_ status: DependencyStatus, checked: Bool) {
+        applyingDependencyStatus = true
+        dependencyStatus = status
+        applyingDependencyStatus = false
+        dependenciesChecked = checked
+        downloadGate.setDependencies(status.gateHealth(checked: checked))
+    }
+
+    // MARK: - Download gate payload
+
+    /// The `downloadGate` object of the wire contract (PLAN §3.4): the gate's
+    /// verdict + schedule plus queue counters, the last finish time and the
+    /// library volume's name. Cheap enough to call on every state update.
+    func downloadGatePayload() -> [String: Any] {
+        downloadGate.bridgePayload(
+            pending: downloadService.pendingCount,
+            active: downloadService.activeCount,
+            failed: downloadService.failedCount,
+            lastFinishedAt: downloadService.lastFinishedAt,
+            volumeName: libraryVolumeName
+        )
+    }
+
+    /// Display name of the volume the library lives on ("Backup Drive"), for
+    /// "Library folder not found — connect <name>". While the volume is gone
+    /// the last known name is kept.
+    var libraryVolumeName: String? {
+        guard let root = settings.downloadFolderPath, !root.isEmpty else { return nil }
+        if let cached = cachedVolumeName, cached.root == root, !libraryFolderAvailable { return cached.name }
+        let name = Self.volumeName(forLibraryRoot: root, available: libraryFolderAvailable)
+        if libraryFolderAvailable { cachedVolumeName = (root, name) }
+        return name
+    }
+
+    /// `/Volumes/<name>/...` → `<name>`; otherwise the volume's display name
+    /// (`.volumeNameKey`) while the folder is reachable; otherwise the last
+    /// path component of the library folder.
+    static func volumeName(forLibraryRoot root: String, available: Bool) -> String {
+        let parts = root.split(separator: "/", omittingEmptySubsequences: true)
+        if parts.count >= 2, parts[0] == "Volumes" { return String(parts[1]) }
+        if available,
+           let name = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeNameKey]).volumeName,
+           !name.isEmpty {
+            return name
+        }
+        return (root as NSString).lastPathComponent
     }
 
     // MARK: - Download

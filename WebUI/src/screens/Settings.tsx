@@ -3,6 +3,15 @@ import { useState, useEffect, useMemo } from 'react'
 import { useAppStore } from '../store'
 import type { AppSettings, LibraryScanResult } from '../types'
 import { formatBytes } from '../utils'
+import DownloadStatusCard from '../components/DownloadStatusCard'
+import {
+  MINUTES_PER_DAY,
+  formatClock,
+  validateWindow,
+  windowOptions,
+  windowSummary,
+  toneColor,
+} from '../lib/downloadStatus'
 
 const QUALITY_OPTIONS = [
   { value: 'best',     label: 'Best Available (up to 1080p)' },
@@ -47,7 +56,7 @@ function SettingRow({
           {label}
         </label>
         {description && (
-          <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+          <div style={{ fontSize: 13, color: 'var(--text-tertiary)' }}>
             {description}
           </div>
         )}
@@ -76,13 +85,35 @@ const PANEL_STYLE = {
 
 // Only these keys are user-editable here. The download folder is changed
 // through the relocation flow (Change… button), never by "Save".
-type EditableSettings = Pick<AppSettings, 'downloadQuality' | 'checkDepsOnLaunch' | 'editorAutoLockMinutes'>
+type EditableSettings = Pick<
+  AppSettings,
+  | 'downloadQuality' | 'checkDepsOnLaunch' | 'editorAutoLockMinutes'
+  | 'downloadScheduleEnabled' | 'downloadWindowStartMinute' | 'downloadWindowEndMinute'
+  | 'keepAwakeWhileQueued' | 'minFreeDiskGB'
+>
+// Defaults mirror Swift's AppSettings (PLAN §3.4) for blobs that predate them.
+const DEFAULT_WINDOW_START = 1380
+const DEFAULT_WINDOW_END = 240
+const DEFAULT_MIN_FREE_GB = 5
 function pickEditable(s: AppSettings): EditableSettings {
   return {
     downloadQuality: s.downloadQuality ?? 'best',
     checkDepsOnLaunch: s.checkDepsOnLaunch ?? true,
     editorAutoLockMinutes: s.editorAutoLockMinutes ?? 10,
+    downloadScheduleEnabled: s.downloadScheduleEnabled ?? true,
+    downloadWindowStartMinute: s.downloadWindowStartMinute ?? DEFAULT_WINDOW_START,
+    downloadWindowEndMinute: s.downloadWindowEndMinute ?? DEFAULT_WINDOW_END,
+    keepAwakeWhileQueued: s.keepAwakeWhileQueued ?? true,
+    minFreeDiskGB: s.minFreeDiskGB ?? DEFAULT_MIN_FREE_GB,
   }
+}
+
+/** The 30-minute grid, plus the stored value itself if it is off-grid (a
+ *  hand-edited or older setting) so the <select> can always show it. */
+function timeOptions(current: number) {
+  const base = windowOptions()
+  if (current % 30 === 0 || current < 0 || current >= MINUTES_PER_DAY) return base
+  return [...base, { value: current, label: formatClock(current) }].sort((a, b) => a.value - b.value)
 }
 
 export default function Settings() {
@@ -91,12 +122,17 @@ export default function Settings() {
   const [local, setLocal] = useState<EditableSettings>(() => pickEditable(settings))
   const [saved, setSaved] = useState(false)
   const [checkingDeps, setCheckingDeps] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
+  // Raw text of the free-space field while it is being typed; null = show
+  // the committed number.
+  const [diskDraft, setDiskDraft] = useState<string | null>(null)
 
   useEffect(() => {
     setLocal(pickEditable(settings))
   }, [settings])
 
   const handleSave = () => {
+    if (saveBlocked) return
     send({ type: 'saveSettings', payload: { ...settings, ...local } })
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
@@ -113,6 +149,21 @@ export default function Settings() {
   }
 
   const hasChanges = JSON.stringify(local) !== JSON.stringify(pickEditable(settings))
+
+  // Download window validation (R2). Equal times can never be saved: Swift
+  // would discard both values and toast.
+  const windowStart = local.downloadWindowStartMinute ?? DEFAULT_WINDOW_START
+  const windowEnd = local.downloadWindowEndMinute ?? DEFAULT_WINDOW_END
+  const scheduleOn = local.downloadScheduleEnabled ?? true
+  const windowCheck = validateWindow(windowStart, windowEnd)
+  const diskDraftValue = diskDraft === null ? null : Number(diskDraft)
+  const diskInvalid = diskDraftValue !== null
+    && !(Number.isInteger(diskDraftValue) && diskDraftValue >= 1 && diskDraftValue <= 500)
+  const saveBlocked = windowCheck?.level === 'error' || diskInvalid
+  const revert = () => {
+    setLocal(pickEditable(settings))
+    setDiskDraft(null)
+  }
 
   const counts = useMemo(() => {
     let total = 0, ready = 0, failed = 0, pending = 0
@@ -252,6 +303,107 @@ export default function Settings() {
         <div>
           <p className="lt-label" style={{ marginBottom: 10 }}>Downloads</p>
           <div style={PANEL_STYLE}>
+            {/* Live status — reflects the saved schedule, not the edits below. */}
+            <DownloadStatusCard />
+
+            <Divider />
+
+            <SettingRow
+              label="Only download at night"
+              description={scheduleOn
+                ? 'Videos download only inside the window below, so playback stays smooth the rest of the day.'
+                : 'Downloads can run at any time, except while a video is playing.'}
+              htmlFor="setting-schedule"
+            >
+              <input
+                id="setting-schedule"
+                type="checkbox"
+                checked={scheduleOn}
+                onChange={e => setLocal(prev => ({ ...prev, downloadScheduleEnabled: e.target.checked }))}
+                style={{ width: 20, height: 20, accentColor: 'var(--accent)' }}
+              />
+            </SettingRow>
+
+            <Divider />
+
+            <div aria-disabled={!scheduleOn} style={{ opacity: scheduleOn ? 1 : 0.5 }}>
+              <SettingRow
+                label="Download window"
+                description={windowCheck?.level === 'error'
+                  ? 'Choose two different times'
+                  : windowSummary(windowStart, windowEnd)}
+              >
+                <div role="group" aria-label="Download window" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <select
+                    className="lt-input"
+                    aria-label="Window start"
+                    value={windowStart}
+                    disabled={!scheduleOn}
+                    onChange={e => setLocal(prev => ({ ...prev, downloadWindowStartMinute: Number(e.target.value) }))}
+                    style={{ width: 128, padding: '7px 28px 7px 12px' }}
+                  >
+                    {timeOptions(windowStart).map(o => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                  <span aria-hidden style={{ fontSize: 13, color: 'var(--text-secondary)' }}>to</span>
+                  <select
+                    className="lt-input"
+                    aria-label="Window end"
+                    value={windowEnd}
+                    disabled={!scheduleOn}
+                    onChange={e => setLocal(prev => ({ ...prev, downloadWindowEndMinute: Number(e.target.value) }))}
+                    style={{ width: 128, padding: '7px 28px 7px 12px' }}
+                  >
+                    {timeOptions(windowEnd).map(o => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </SettingRow>
+              <div style={{ padding: '0 20px 14px', marginTop: -6 }}>
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  Your Mac needs to be awake and LocalTube open during this time.
+                </div>
+              </div>
+            </div>
+            {windowCheck && (
+              <div
+                role={windowCheck.level === 'error' ? 'alert' : 'status'}
+                style={{
+                  margin: '0 20px 14px',
+                  fontSize: 13,
+                  lineHeight: 1.45,
+                  color: windowCheck.level === 'error'
+                    ? 'var(--destructive)'
+                    : windowCheck.level === 'warning' ? toneColor('amber') : 'var(--blue)',
+                }}
+              >
+                {windowCheck.message}
+              </div>
+            )}
+
+            <Divider />
+
+            <SettingRow
+              label="Keep this Mac awake while videos are waiting"
+              htmlFor="setting-keepawake"
+            >
+              <input
+                id="setting-keepawake"
+                type="checkbox"
+                checked={local.keepAwakeWhileQueued ?? true}
+                onChange={e => setLocal(prev => ({ ...prev, keepAwakeWhileQueued: e.target.checked }))}
+                style={{ width: 20, height: 20, accentColor: 'var(--accent)' }}
+              />
+            </SettingRow>
+            <div style={{ padding: '0 20px 16px', marginTop: -6, fontSize: 13, color: 'var(--text-tertiary)', lineHeight: 1.45 }}>
+              Downloads never run while a video is playing. A sleeping Mac cannot download — leave it
+              plugged in; LocalTube keeps it awake while videos are waiting.
+            </div>
+
+            <Divider />
+
             <SettingRow
               label="Download Quality"
               description="Quality for new downloads. H.264 is preferred so videos play smoothly."
@@ -285,6 +437,76 @@ export default function Settings() {
                 style={{ width: 18, height: 18, accentColor: 'var(--accent)' }}
               />
             </SettingRow>
+
+            <Divider />
+
+            {/* Advanced — rarely needed */}
+            <div style={{ padding: '10px 20px' }}>
+              <button
+                type="button"
+                onClick={() => setShowAdvanced(v => !v)}
+                aria-expanded={showAdvanced}
+                aria-controls="download-advanced"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  background: 'none',
+                  border: 'none',
+                  padding: '4px 0',
+                  color: 'var(--text-secondary)',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                <svg
+                  width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden
+                  style={{ transform: showAdvanced ? 'rotate(90deg)' : 'none', transition: 'transform 140ms ease' }}
+                >
+                  <path d="M3 1.5L7 5L3 8.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                Advanced
+              </button>
+            </div>
+            {showAdvanced && (
+              <div id="download-advanced">
+                <SettingRow
+                  label="Stop downloading when free space is below"
+                  description={
+                    diskInvalid
+                      ? <span role="alert" style={{ color: 'var(--destructive)' }}>Enter a whole number from 1 to 500.</span>
+                      : 'Downloads pause on their own and resume when there is room again.'
+                  }
+                  htmlFor="setting-mindisk"
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      id="setting-mindisk"
+                      className="lt-input"
+                      type="number"
+                      inputMode="numeric"
+                      min={1}
+                      max={500}
+                      step={1}
+                      value={diskDraft ?? String(local.minFreeDiskGB ?? DEFAULT_MIN_FREE_GB)}
+                      aria-invalid={diskInvalid}
+                      onChange={e => {
+                        const raw = e.target.value
+                        setDiskDraft(raw)
+                        const n = Number(raw)
+                        if (raw.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= 500) {
+                          setLocal(prev => ({ ...prev, minFreeDiskGB: n }))
+                        }
+                      }}
+                      onBlur={() => setDiskDraft(null)}
+                      style={{ width: 84, padding: '7px 10px' }}
+                    />
+                    <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>GB</span>
+                  </div>
+                </SettingRow>
+              </div>
+            )}
           </div>
         </div>
 
@@ -397,7 +619,7 @@ export default function Settings() {
             {!saved && (
               <button
                 className="lt-btn-ghost"
-                onClick={() => setLocal(pickEditable(settings))}
+                onClick={revert}
                 style={{ fontSize: 13 }}
               >
                 Revert
@@ -406,7 +628,13 @@ export default function Settings() {
             <button
               className="lt-btn-primary"
               onClick={handleSave}
-              style={{ fontSize: 13, padding: '8px 16px' }}
+              disabled={saveBlocked}
+              title={saveBlocked ? 'Fix the highlighted setting to save' : undefined}
+              style={{
+                fontSize: 13,
+                padding: '8px 16px',
+                ...(saveBlocked ? { opacity: 0.5, cursor: 'not-allowed' } : null),
+              }}
             >
               {saved ? (
                 <>

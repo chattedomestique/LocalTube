@@ -43,9 +43,9 @@ final class LibraryStore {
     var activeProfileId: UUID? {
         didSet {
             if let id = activeProfileId {
-                UserDefaults.standard.set(id.uuidString, forKey: Self.activeProfileKey)
+                userDefaults.set(id.uuidString, forKey: Self.activeProfileKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: Self.activeProfileKey)
+                userDefaults.removeObject(forKey: Self.activeProfileKey)
             }
         }
     }
@@ -58,6 +58,99 @@ final class LibraryStore {
     private(set) var hasLoaded = false
 
     var undoManager: UndoManager?
+
+    /// Deleted-from-source-channel tombstones (D10): channelId → youtube video
+    /// ids that sync must not bring back. Mirrors `channel_exclusions`.
+    var excludedVideoIds: [UUID: Set<String>] = [:]
+
+    // MARK: - Init / ordered persistence
+    //
+    // Every write that touches a row another write may depend on (channel
+    // insert before its videos, video insert before its download start, ...)
+    // goes through ONE serial consumer, so database order == call order.
+    // Independent `Task { await db.x() }` per write gave no such guarantee
+    // (PS-15): a later `queued` could be overtaken by an earlier `downloading`.
+
+    @ObservationIgnored private let database: DatabaseService
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let persistContinuation: AsyncStream<PersistOp>.Continuation
+    @ObservationIgnored private let persistConsumer: Task<Void, Never>
+
+    private struct PersistOp: Sendable {
+        let context: String
+        /// Failures are logged here and also reported to `completion`.
+        let work: @Sendable (DatabaseService) async throws -> Void
+        let retryDelays: [TimeInterval]
+        let completion: (@Sendable (Error?) -> Void)?
+    }
+
+    init(database: DatabaseService = .shared, userDefaults: UserDefaults = .standard) {
+        self.database = database
+        self.userDefaults = userDefaults
+        let (stream, continuation) = AsyncStream.makeStream(of: PersistOp.self)
+        persistContinuation = continuation
+        persistConsumer = Task.detached {
+            for await op in stream {
+                var failure: Error?
+                var attempt = 0
+                while true {
+                    do {
+                        try await op.work(database)
+                        failure = nil
+                        break
+                    } catch {
+                        failure = error
+                        if attempt < op.retryDelays.count {
+                            AppLogger.error("Persist [\(op.context)] failed (attempt \(attempt + 1)), retrying: \(error.localizedDescription)")
+                            let ns = UInt64(max(0, op.retryDelays[attempt]) * 1_000_000_000)
+                            try? await Task.sleep(nanoseconds: ns)
+                            attempt += 1
+                            continue
+                        }
+                        break
+                    }
+                }
+                if let failure {
+                    AppLogger.error("Persist [\(op.context)] failed: \(failure.localizedDescription)")
+                }
+                op.completion?(failure)
+            }
+        }
+    }
+
+    deinit {
+        persistContinuation.finish()
+    }
+
+    /// Queues a database write behind every earlier one. Fire-and-forget:
+    /// failures are logged by the consumer, never swallowed silently.
+    func persistOrdered(
+        _ context: String,
+        _ work: @Sendable @escaping (DatabaseService) async throws -> Void
+    ) {
+        persistContinuation.yield(PersistOp(context: context, work: work, retryDelays: [], completion: nil))
+    }
+
+    /// Queues a write and waits for it. Retries after each delay in
+    /// `retryDelays` (the consumer stays blocked meanwhile, so later writes
+    /// keep their order) and throws the last error if it still fails.
+    func persistOrderedAwaiting(
+        _ context: String,
+        retryDelays: [TimeInterval] = [],
+        _ work: @Sendable @escaping (DatabaseService) async throws -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let op = PersistOp(context: context, work: work, retryDelays: retryDelays) { error in
+                if let error { cont.resume(throwing: error) } else { cont.resume() }
+            }
+            persistContinuation.yield(op)
+        }
+    }
+
+    /// Resolves once every write queued before this call has been attempted.
+    func flushPersistence() async {
+        try? await persistOrderedAwaiting("flush") { _ in }
+    }
 
     // MARK: - Lookup
 
@@ -88,26 +181,27 @@ final class LibraryStore {
 
     func load() async {
         do {
-            try await DatabaseService.shared.open()
-            let loaded = try await DatabaseService.shared.fetchAllChannels()
+            try await database.open()
+            let loaded = try await database.fetchAllChannels()
             channels = loaded
             for channel in channels {
-                var vids = try await DatabaseService.shared.fetchVideos(forChannelId: channel.id)
+                var vids = try await database.fetchVideos(forChannelId: channel.id)
                 vids = await healInterruptedDownloads(vids)
                 videos[channel.id] = vids
             }
             // Profiles + assignments + favorites
-            profiles = try await DatabaseService.shared.fetchAllProfiles()
-            profileChannels = try await DatabaseService.shared.fetchAllProfileChannels()
-            profileFavorites = try await DatabaseService.shared.fetchAllProfileFavorites()
-            profileHiddenChannels = try await DatabaseService.shared.fetchAllProfileHiddenChannels()
-            playlists = try await DatabaseService.shared.fetchAllPlaylists()
-            playlistVideos = try await DatabaseService.shared.fetchAllPlaylistVideos()
+            profiles = try await database.fetchAllProfiles()
+            profileChannels = try await database.fetchAllProfileChannels()
+            profileFavorites = try await database.fetchAllProfileFavorites()
+            profileHiddenChannels = try await database.fetchAllProfileHiddenChannels()
+            playlists = try await database.fetchAllPlaylists()
+            playlistVideos = try await database.fetchAllPlaylistVideos()
+            excludedVideoIds = try await database.allExclusions()
             await ensureUpNextPlaylists()
             // Restore the persisted active profile if it still exists. If the
             // stored id refers to a deleted profile, fall back to nil so the
             // user picks again.
-            if let stored = UserDefaults.standard.string(forKey: Self.activeProfileKey),
+            if let stored = userDefaults.string(forKey: Self.activeProfileKey),
                let storedId = UUID(uuidString: stored),
                profiles.contains(where: { $0.id == storedId }) {
                 activeProfileId = storedId
@@ -127,13 +221,15 @@ final class LibraryStore {
     /// relocation) so memory reflects exactly what was committed.
     func reloadFromDatabase() async {
         do {
-            let loaded = try await DatabaseService.shared.fetchAllChannels()
+            let loaded = try await database.fetchAllChannels()
             var fresh: [UUID: [Video]] = [:]
             for channel in loaded {
-                fresh[channel.id] = try await DatabaseService.shared.fetchVideos(forChannelId: channel.id)
+                fresh[channel.id] = try await database.fetchVideos(forChannelId: channel.id)
             }
+            let exclusions = try await database.allExclusions()
             channels = loaded
             videos = fresh
+            excludedVideoIds = exclusions
         } catch {
             AppLogger.error("LibraryStore.reloadFromDatabase failed: \(error.localizedDescription)")
         }
@@ -153,12 +249,10 @@ final class LibraryStore {
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx].activePlaylistId = upNext.id
         }
-        Task {
-            await persist("insertProfile") {
-                try await DatabaseService.shared.insertProfile(profile)
-                try await DatabaseService.shared.insertPlaylist(upNext)
-                try await DatabaseService.shared.setActivePlaylist(profileId: profile.id, playlistId: upNext.id)
-            }
+        persistOrdered("insertProfile") { database in
+            try await database.insertProfile(profile)
+            try await database.insertPlaylist(upNext)
+            try await database.setActivePlaylist(profileId: profile.id, playlistId: upNext.id)
         }
     }
 
@@ -177,8 +271,8 @@ final class LibraryStore {
                     if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
                         profiles[idx].activePlaylistId = sys.id
                     }
-                    await persist("seed active playlist") {
-                        try await DatabaseService.shared.setActivePlaylist(profileId: profile.id, playlistId: sys.id)
+                    persistOrdered("seed active playlist") { database in
+                        try await database.setActivePlaylist(profileId: profile.id, playlistId: sys.id)
                     }
                 }
                 continue
@@ -189,9 +283,9 @@ final class LibraryStore {
             if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
                 profiles[idx].activePlaylistId = upNext.id
             }
-            await persist("create Up Next") {
-                try await DatabaseService.shared.insertPlaylist(upNext)
-                try await DatabaseService.shared.setActivePlaylist(profileId: profile.id, playlistId: upNext.id)
+            persistOrdered("create Up Next") { database in
+                try await database.insertPlaylist(upNext)
+                try await database.setActivePlaylist(profileId: profile.id, playlistId: upNext.id)
             }
         }
     }
@@ -201,10 +295,8 @@ final class LibraryStore {
         let playlist = Playlist(profileId: profileId, name: name, sortOrder: count)
         playlists.append(playlist)
         playlistVideos[playlist.id] = []
-        Task {
-            await persist("createPlaylist") {
-                try await DatabaseService.shared.insertPlaylist(playlist)
-            }
+        persistOrdered("createPlaylist") { database in
+            try await database.insertPlaylist(playlist)
         }
         return playlist
     }
@@ -213,10 +305,8 @@ final class LibraryStore {
         guard let idx = playlists.firstIndex(where: { $0.id == id }), !playlists[idx].isSystem else { return }
         playlists[idx].name = name
         let snapshot = playlists[idx]
-        Task {
-            await persist("renamePlaylist") {
-                try await DatabaseService.shared.updatePlaylist(snapshot)
-            }
+        persistOrdered("renamePlaylist") { database in
+            try await database.updatePlaylist(snapshot)
         }
     }
 
@@ -230,36 +320,28 @@ final class LibraryStore {
             profiles[pIdx].activePlaylistId = sys?.id
             let profileId = profiles[pIdx].id
             let fallback = sys?.id
-            Task {
-                await persist("reset active after delete") {
-                    try await DatabaseService.shared.setActivePlaylist(profileId: profileId, playlistId: fallback)
-                }
+            persistOrdered("reset active after delete") { database in
+                try await database.setActivePlaylist(profileId: profileId, playlistId: fallback)
             }
         }
-        Task {
-            await persist("deletePlaylist") {
-                try await DatabaseService.shared.deletePlaylist(id: id)
-            }
+        persistOrdered("deletePlaylist") { database in
+            try await database.deletePlaylist(id: id)
         }
     }
 
     func setActivePlaylist(profileId: UUID, playlistId: UUID?) {
         guard let idx = profiles.firstIndex(where: { $0.id == profileId }) else { return }
         profiles[idx].activePlaylistId = playlistId
-        Task {
-            await persist("setActivePlaylist") {
-                try await DatabaseService.shared.setActivePlaylist(profileId: profileId, playlistId: playlistId)
-            }
+        persistOrdered("setActivePlaylist") { database in
+            try await database.setActivePlaylist(profileId: profileId, playlistId: playlistId)
         }
     }
 
     func setAutoPlaybackMode(profileId: UUID, mode: String) {
         guard let idx = profiles.firstIndex(where: { $0.id == profileId }) else { return }
         profiles[idx].autoPlaybackMode = mode
-        Task {
-            await persist("setAutoPlaybackMode") {
-                try await DatabaseService.shared.setAutoPlaybackMode(profileId: profileId, mode: mode)
-            }
+        persistOrdered("setAutoPlaybackMode") { database in
+            try await database.setAutoPlaybackMode(profileId: profileId, mode: mode)
         }
     }
 
@@ -270,23 +352,19 @@ final class LibraryStore {
         let position = list.count
         list.append(videoId)
         playlistVideos[playlistId] = list
-        Task {
-            await persist("addToPlaylist") {
-                try await DatabaseService.shared.addVideoToPlaylist(
-                    playlistId: playlistId, videoId: videoId, sortOrder: position
-                )
-            }
+        persistOrdered("addToPlaylist") { database in
+            try await database.addVideoToPlaylist(
+                playlistId: playlistId, videoId: videoId, sortOrder: position
+            )
         }
     }
 
     func removeFromPlaylist(playlistId: UUID, videoId: UUID) {
         playlistVideos[playlistId]?.removeAll { $0 == videoId }
-        Task {
-            await persist("removeFromPlaylist") {
-                try await DatabaseService.shared.removeVideoFromPlaylist(
-                    playlistId: playlistId, videoId: videoId
-                )
-            }
+        persistOrdered("removeFromPlaylist") { database in
+            try await database.removeVideoFromPlaylist(
+                playlistId: playlistId, videoId: videoId
+            )
         }
     }
 
@@ -299,29 +377,23 @@ final class LibraryStore {
             return true
         }
         playlistVideos[playlistId] = cleaned
-        Task {
-            await persist("reorderPlaylist") {
-                try await DatabaseService.shared.setPlaylistVideos(playlistId: playlistId, videoIds: cleaned)
-            }
+        persistOrdered("reorderPlaylist") { database in
+            try await database.setPlaylistVideos(playlistId: playlistId, videoIds: cleaned)
         }
     }
 
     func clearPlaylist(playlistId: UUID) {
         playlistVideos[playlistId] = []
-        Task {
-            await persist("clearPlaylist") {
-                try await DatabaseService.shared.setPlaylistVideos(playlistId: playlistId, videoIds: [])
-            }
+        persistOrdered("clearPlaylist") { database in
+            try await database.setPlaylistVideos(playlistId: playlistId, videoIds: [])
         }
     }
 
     func updateProfile(_ profile: Profile) {
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
-            Task {
-                await persist("updateProfile") {
-                    try await DatabaseService.shared.updateProfile(profile)
-                }
+            persistOrdered("updateProfile") { database in
+                try await database.updateProfile(profile)
             }
         }
     }
@@ -337,10 +409,8 @@ final class LibraryStore {
         playlists.removeAll { $0.profileId == id }
         for plid in ownedPlaylists { playlistVideos.removeValue(forKey: plid) }
         if activeProfileId == id { activeProfileId = nil }
-        Task {
-            await persist("deleteProfile") {
-                try await DatabaseService.shared.deleteProfile(id: id)
-            }
+        persistOrdered("deleteProfile") { database in
+            try await database.deleteProfile(id: id)
         }
     }
 
@@ -353,12 +423,10 @@ final class LibraryStore {
             return true
         }
         profileChannels[profileId] = Set(ids)
-        Task {
-            await persist("setProfileChannels") {
-                try await DatabaseService.shared.setProfileChannels(
-                    profileId: profileId, channelIds: ids
-                )
-            }
+        persistOrdered("setProfileChannels") { database in
+            try await database.setProfileChannels(
+                profileId: profileId, channelIds: ids
+            )
         }
     }
 
@@ -377,13 +445,11 @@ final class LibraryStore {
         var current = profileHiddenChannels[profileId] ?? []
         if hidden { current.insert(channelId) } else { current.remove(channelId) }
         profileHiddenChannels[profileId] = current
-        Task {
-            await persist("setChannelHidden") {
-                if hidden {
-                    try await DatabaseService.shared.hideChannel(profileId: profileId, channelId: channelId)
-                } else {
-                    try await DatabaseService.shared.unhideChannel(profileId: profileId, channelId: channelId)
-                }
+        persistOrdered("setChannelHidden") { database in
+            if hidden {
+                try await database.hideChannel(profileId: profileId, channelId: channelId)
+            } else {
+                try await database.unhideChannel(profileId: profileId, channelId: channelId)
             }
         }
     }
@@ -392,35 +458,34 @@ final class LibraryStore {
         var current = profileFavorites[profileId] ?? []
         if isFavorite { current.insert(videoId) } else { current.remove(videoId) }
         profileFavorites[profileId] = current
-        Task {
-            await persist("setFavorite") {
-                if isFavorite {
-                    try await DatabaseService.shared.addFavorite(profileId: profileId, videoId: videoId)
-                } else {
-                    try await DatabaseService.shared.removeFavorite(profileId: profileId, videoId: videoId)
-                }
+        persistOrdered("setFavorite") { database in
+            if isFavorite {
+                try await database.addFavorite(profileId: profileId, videoId: videoId)
+            } else {
+                try await database.removeFavorite(profileId: profileId, videoId: videoId)
             }
         }
     }
 
     /// A download that was mid-flight when the app last quit goes back to
     /// "queued" so `DownloadService.resumePendingDownloads()` picks it up
-    /// automatically; yt-dlp resumes the .part file. (Previously these were
-    /// flipped to "error" and needed a manual Retry each.)
+    /// automatically; yt-dlp resumes the .part file. Progress and the
+    /// reserved `local_file_path` are KEPT (PS-23): the `.part` is still on
+    /// disk, so showing 0 % and forgetting the path would be a lie and would
+    /// let a title change orphan the partial file (PS-07).
     private func healInterruptedDownloads(_ vids: [Video]) async -> [Video] {
         var healed = vids
         var changed: [Video] = []
         for i in healed.indices where healed[i].downloadState == .downloading {
-            healed[i].downloadState    = .queued
-            healed[i].downloadError    = nil
-            healed[i].downloadProgress = 0
+            healed[i].downloadState = .queued
+            healed[i].downloadError = nil
             AppLogger.info("Re-queued interrupted download for video \(healed[i].id)")
             changed.append(healed[i])
         }
         if !changed.isEmpty {
             let snapshot = changed
-            await persist("heal interrupted") {
-                try await DatabaseService.shared.persistVideos(snapshot)
+            persistOrdered("heal interrupted") { database in
+                try await database.persistVideos(snapshot)
             }
         }
         return healed
@@ -453,10 +518,8 @@ final class LibraryStore {
         }
         undoManager?.setActionName("Add Channel")
 
-        Task {
-            await persist("insertChannel") {
-                try await DatabaseService.shared.insertChannel(channel)
-            }
+        persistOrdered("insertChannel") { database in
+            try await database.insertChannel(channel)
         }
     }
 
@@ -467,6 +530,7 @@ final class LibraryStore {
 
         channels.removeAll { $0.id == id }
         videos.removeValue(forKey: id)
+        excludedVideoIds.removeValue(forKey: id)   // mirrors ON DELETE CASCADE
         pruneReferences(toChannel: id, videoIds: removedVideoIds)
 
         if registerRedo {
@@ -481,19 +545,17 @@ final class LibraryStore {
                 Task { @MainActor in
                     target.channels.append(ch)
                     target.videos[ch.id] = vids
-                    await target.persist("undo deleteChannel") {
-                        try await DatabaseService.shared.insertChannel(ch)
-                        for v in vids { try await DatabaseService.shared.insertVideo(v) }
+                    target.persistOrdered("undo deleteChannel") { database in
+                        try await database.insertChannel(ch)
+                        try await database.insertVideos(vids)
                     }
                 }
             }
             undoManager?.setActionName("Delete Channel")
         }
 
-        Task {
-            await persist("deleteChannel") {
-                try await DatabaseService.shared.deleteChannel(id: id)
-            }
+        persistOrdered("deleteChannel") { database in
+            try await database.deleteChannel(id: id)
         }
     }
 
@@ -507,10 +569,8 @@ final class LibraryStore {
             }
             undoManager?.setActionName("Rename Channel")
 
-            Task {
-                await persist("updateChannel") {
-                    try await DatabaseService.shared.updateChannel(channel)
-                }
+            persistOrdered("updateChannel") { database in
+                try await database.updateChannel(channel)
             }
         }
     }
@@ -522,31 +582,42 @@ final class LibraryStore {
             channels[i] = ch
         }
         let reordered = channels
-        Task {
-            do {
-                try await DatabaseService.shared.updateChannelsBatched(reordered)
-            } catch {
-                AppLogger.error("moveChannels persist failed: \(error.localizedDescription)")
-            }
+        persistOrdered("moveChannels") { database in
+            try await database.updateChannelsBatched(reordered)
         }
     }
 
     // MARK: - Video CRUD
 
+    /// Adding a video manually (or undoing a delete) lifts any tombstone for
+    /// the same youtube id (D10); the sync path filters exclusions out
+    /// before it ever calls this.
     func addVideo(_ video: Video) {
         var arr = videos[video.channelId] ?? []
         arr.append(video)
         videos[video.channelId] = arr
+        clearExclusion(channelId: video.channelId, youtubeVideoId: video.youtubeVideoId)
 
         undoManager?.registerUndo(withTarget: self) { [vid = video] target in
             Task { @MainActor in target.removeVideo(id: vid.id) }
         }
         undoManager?.setActionName("Add Video")
 
-        Task {
-            await persist("insertVideo") {
-                try await DatabaseService.shared.insertVideo(video)
-            }
+        persistOrdered("insertVideo") { database in
+            try await database.insertVideo(video)
+        }
+    }
+
+    /// Bulk add for sync: one in-memory append and ONE database transaction
+    /// (all rows or none). No per-video undo registration.
+    func addVideos(_ newVideos: [Video]) {
+        guard !newVideos.isEmpty else { return }
+        for video in newVideos {
+            videos[video.channelId, default: []].append(video)
+            clearExclusion(channelId: video.channelId, youtubeVideoId: video.youtubeVideoId)
+        }
+        persistOrdered("insertVideos") { database in
+            try await database.insertVideos(newVideos)
         }
     }
 
@@ -560,10 +631,8 @@ final class LibraryStore {
         }
         undoManager?.setActionName("Remove Video")
 
-        Task {
-            await persist("deleteVideo") {
-                try await DatabaseService.shared.deleteVideo(id: id)
-            }
+        persistOrdered("deleteVideo") { database in
+            try await database.deleteVideo(id: id)
         }
     }
 
@@ -578,11 +647,160 @@ final class LibraryStore {
     func updateVideoAndPersist(_ video: Video, context: String) {
         guard videos[video.channelId]?.contains(where: { $0.id == video.id }) == true else { return }
         updateVideo(video)
-        Task {
-            await persist(context) {
-                try await DatabaseService.shared.updateVideo(video)
+        persistOrdered(context) { database in
+            try await database.updateVideo(video)
+        }
+    }
+
+    // MARK: - Exclusions (D10: deleted source videos stay deleted)
+
+    func isExcluded(channelId: UUID, youtubeVideoId: String) -> Bool {
+        excludedVideoIds[channelId]?.contains(youtubeVideoId) == true
+    }
+
+    /// Remembers that the parent deleted this video so sync skips it. Call
+    /// alongside `removeVideo` for videos of source channels.
+    func excludeVideo(_ video: Video) {
+        let channelId = video.channelId
+        let youtubeId = video.youtubeVideoId
+        guard excludedVideoIds[channelId]?.contains(youtubeId) != true else { return }
+        excludedVideoIds[channelId, default: []].insert(youtubeId)
+        let deletedAt = Date()
+        persistOrdered("addExclusion") { database in
+            try await database.addExclusion(channelId: channelId, youtubeVideoId: youtubeId, deletedAt: deletedAt)
+        }
+    }
+
+    /// Lifts a tombstone (manual re-add of the same video). No-op if absent.
+    func clearExclusion(channelId: UUID, youtubeVideoId: String) {
+        guard excludedVideoIds[channelId]?.contains(youtubeVideoId) == true else { return }
+        excludedVideoIds[channelId]?.remove(youtubeVideoId)
+        if excludedVideoIds[channelId]?.isEmpty == true { excludedVideoIds.removeValue(forKey: channelId) }
+        persistOrdered("removeExclusion") { database in
+            try await database.removeExclusion(channelId: channelId, youtubeVideoId: youtubeVideoId)
+        }
+    }
+
+    // MARK: - Download state transitions (ordered, column-scoped)
+    //
+    // Each method mutates the CURRENT stored copy in memory (never a caller's
+    // stale snapshot, PS-05) and queues the matching column-scoped database
+    // write behind everything queued before it, so a later `queued` can never
+    // be overtaken by an earlier `downloading`. A video that is no longer in
+    // memory (deleted mid-download) is skipped entirely: no resurrection and
+    // no 0-row write error.
+
+    /// Mutates the stored copy of a video in memory only (progress ticks,
+    /// phase-derived fields). Returns the updated video, or nil if the video
+    /// is gone. Use the `persistDownload*` methods for state that must
+    /// survive a relaunch.
+    @discardableResult
+    func updateVideoDownloadFields(id: UUID, _ mutate: (inout Video) -> Void) -> Video? {
+        for channelId in videos.keys {
+            guard let idx = videos[channelId]?.firstIndex(where: { $0.id == id }) else { continue }
+            guard var video = videos[channelId]?[idx] else { return nil }
+            mutate(&video)
+            videos[channelId]?[idx] = video
+            return video
+        }
+        return nil
+    }
+
+    /// `queued → downloading` with the reserved output path persisted (D6).
+    /// `title == nil` keeps the current title.
+    @discardableResult
+    func persistDownloadStarted(id: UUID, reservedPath: String, title: String? = nil) -> Bool {
+        guard updateVideoDownloadFields(id: id, { v in
+            v.downloadState = .downloading
+            v.localFilePath = reservedPath
+            if let title { v.title = title }
+            v.downloadError = nil
+            v.downloadErrorKind = nil
+            v.nextAttemptAt = nil
+        }) != nil else { return false }
+        persistOrdered("markDownloadStarted") { database in
+            try await database.markDownloadStarted(id: id, reservedPath: reservedPath, title: title)
+        }
+        return true
+    }
+
+    /// Back to `queued` (pause, interrupt, or retry eligibility). The reserved
+    /// path stays; progress stays unless `keepProgress` is false.
+    @discardableResult
+    func persistDownloadQueued(id: UUID, keepProgress: Bool) -> Bool {
+        guard updateVideoDownloadFields(id: id, { v in
+            v.downloadState = .queued
+            if !keepProgress { v.downloadProgress = 0 }
+            v.downloadError = nil
+            v.downloadErrorKind = nil
+            v.nextAttemptAt = nil
+        }) != nil else { return false }
+        persistOrdered("markQueued") { database in
+            try await database.markQueued(id: id, keepProgress: keepProgress)
+        }
+        return true
+    }
+
+    /// Failure bookkeeping + `error` state. `kind` is a `DownloadFailureKind`
+    /// raw value; `nextAttemptAt == nil` means parked.
+    @discardableResult
+    func persistDownloadFailed(
+        id: UUID, kind: String?, message: String,
+        attemptCount: Int, lastAttemptAt: Date?, nextAttemptAt: Date?
+    ) -> Bool {
+        guard updateVideoDownloadFields(id: id, { v in
+            v.downloadState = .error
+            v.downloadError = message
+            v.downloadErrorKind = kind
+            v.attemptCount = attemptCount
+            v.lastAttemptAt = lastAttemptAt
+            v.nextAttemptAt = nextAttemptAt
+        }) != nil else { return false }
+        persistOrdered("markFailed") { database in
+            try await database.markFailed(
+                id: id, kind: kind, message: message, attemptCount: attemptCount,
+                lastAttemptAt: lastAttemptAt, nextAttemptAt: nextAttemptAt
+            )
+        }
+        return true
+    }
+
+    /// Success. Memory flips to `.ready` immediately (the file is on disk and
+    /// playable); the database write is awaited and retried after each delay
+    /// in `retryDelays` (D9: 1/2/4 s). Throws only if every attempt failed,
+    /// which the caller must NOT treat as a download failure. Returns false
+    /// without touching the database if the video was deleted meanwhile.
+    @discardableResult
+    func persistDownloadFinalized(
+        id: UUID, path: String, thumbnailPath: String,
+        duration: Double, thumbnailVersion: Int,
+        retryDelays: [TimeInterval] = [1, 2, 4]
+    ) async throws -> Bool {
+        guard updateVideoDownloadFields(id: id, { v in
+            v.downloadState = .ready
+            v.downloadProgress = 1.0
+            v.localFilePath = path
+            v.thumbnailPath = thumbnailPath
+            v.durationSeconds = duration
+            v.thumbnailVersion = thumbnailVersion
+            v.downloadError = nil
+            v.downloadErrorKind = nil
+            v.attemptCount = 0
+            v.nextAttemptAt = nil
+        }) != nil else { return false }
+        try await persistOrderedAwaiting("finalizeDownload", retryDelays: retryDelays) { database in
+            do {
+                try await database.finalizeDownload(
+                    id: id, path: path, thumbnailPath: thumbnailPath,
+                    duration: duration, thumbnailVersion: thumbnailVersion
+                )
+            } catch DatabaseError.unexpectedRowCount(_, _, _, 0) {
+                // Deleted after the memory check: nothing to persist, and
+                // retrying would only stall the queue.
+                AppLogger.info("finalizeDownload: video \(id) no longer in the database")
             }
         }
+        return true
     }
 
     func moveVideos(in channelId: UUID, from source: IndexSet, to destination: Int) {
@@ -594,12 +812,8 @@ final class LibraryStore {
         }
         videos[channelId] = arr
         let updated = arr
-        Task {
-            do {
-                try await DatabaseService.shared.updateVideosBatched(updated)
-            } catch {
-                AppLogger.error("moveVideos persist failed: \(error.localizedDescription)")
-            }
+        persistOrdered("moveVideos") { database in
+            try await database.updateVideosBatched(updated)
         }
     }
 
@@ -608,10 +822,8 @@ final class LibraryStore {
             video.resumePositionSeconds = seconds
             updateVideo(video)
         }
-        Task {
-            await persist("updateResumePosition") {
-                try await DatabaseService.shared.updateResumePosition(videoId: videoId, seconds: seconds)
-            }
+        persistOrdered("updateResumePosition") { database in
+            try await database.updateResumePosition(videoId: videoId, seconds: seconds)
         }
     }
 

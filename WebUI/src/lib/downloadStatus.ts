@@ -1,0 +1,562 @@
+// Pure helpers that turn the Swift-defined `downloadGate` object (PLAN §3.4)
+// and a video's own state into the words a parent reads. No React, no DOM,
+// no globals except `Intl` — everything takes `now` so it is unit-testable.
+//
+// Copy strings follow docs/research-2026-12/ux-design.md R2-R4. Where the
+// UX report's names differ from the plan's wire contract the plan wins:
+// kinds are open | outsideWindow | watching | libraryUnavailable |
+// dependencies | lowDisk.
+
+import type { DownloadGateInfo, DownloadGateKind, Video } from '../types'
+
+// ─── Shared shapes ─────────────────────────────────────────────────────────
+export type StatusTone = 'accent' | 'success' | 'neutral' | 'blue' | 'amber' | 'destructive'
+export type StatusIcon = 'spinner' | 'moon' | 'pause' | 'warning' | 'clock' | 'dots' | 'alert' | 'check'
+
+/** Actions the status card can offer. The caller maps them to bridge messages. */
+export type GateActionKind = 'chooseLibraryFolder' | 'checkDependencies'
+
+export interface GateAction {
+  label: string
+  kind: GateActionKind
+}
+
+/** Live counts, computed from `state.videos` by the caller (see `countDownloads`). */
+export interface GateContext {
+  /** Videos that are queued or downloading. */
+  pending: number
+  /** Videos downloading right now. */
+  active: number
+  /** Videos in the error state. */
+  failed: number
+  /** Force 12/24-hour clocks; undefined follows the Mac's locale. */
+  hour12?: boolean
+}
+
+export interface GateDescription {
+  tone: StatusTone
+  title: string
+  body: string
+  /** Text for the top-bar chip; null = nothing worth showing right now. */
+  chip: { text: string; icon: StatusIcon } | null
+  /** Second, red pill ("2 failed"); null when nothing failed. */
+  failedLabel: string | null
+  action?: GateAction
+}
+
+// ─── Small formatting helpers ──────────────────────────────────────────────
+export const MINUTES_PER_DAY = 1440
+
+/** Intl in newer ICU puts U+202F before AM/PM; normalise so strings are plain. */
+function plainSpaces(s: string): string {
+  return s.replace(/[\u202f\u00a0]/g, ' ')
+}
+
+function plural(n: number, one: string, many: string): string {
+  return n === 1 ? one : many
+}
+
+/** "11:00 PM" for minutes-after-midnight. Follows the locale's 12/24-hour
+ *  convention unless `hour12` is given. Built from a January date so DST
+ *  never shifts the hour. */
+export function formatClock(minutes: number, hour12?: boolean): string {
+  const m = ((Math.round(minutes) % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY
+  const d = new Date(2001, 0, 1, Math.floor(m / 60), m % 60, 0, 0)
+  return clockOf(d, hour12)
+}
+
+function clockOf(d: Date, hour12?: boolean): string {
+  const opts: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }
+  if (hour12 !== undefined) opts.hour12 = hour12
+  return plainSpaces(new Intl.DateTimeFormat(undefined, opts).format(d))
+}
+
+/** "11 PM" when the minutes are :00, else "11:30 PM" (chip wording). */
+function clockShortOf(d: Date, hour12?: boolean): string {
+  if (d.getMinutes() !== 0) return clockOf(d, hour12)
+  const opts: Intl.DateTimeFormatOptions = { hour: 'numeric' }
+  if (hour12 !== undefined) opts.hour12 = hour12
+  return plainSpaces(new Intl.DateTimeFormat(undefined, opts).format(d))
+}
+
+/** Whole local calendar days from `now` to `date` (DST-safe). */
+function dayDiff(date: Date, now: Date): number {
+  const a = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  const b = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+  return Math.round((a - b) / 86_400_000)
+}
+
+/** Length of the window in minutes (overnight aware). 0 when start === end. */
+export function windowLengthMinutes(start: number, end: number): number {
+  return (((end - start) % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY
+}
+
+function formatDuration(totalMinutes: number): string {
+  const h = Math.floor(totalMinutes / 60)
+  const m = totalMinutes % 60
+  if (h === 0) return `${m} ${plural(m, 'minute', 'minutes')}`
+  if (m === 0) return `${h} ${plural(h, 'hour', 'hours')}`
+  return `${h} ${plural(h, 'hour', 'hours')} ${m} minutes`
+}
+
+/** "11:00 PM to 4:00 AM (5 hours, overnight)". */
+export function windowSummary(start: number, end: number, hour12?: boolean): string {
+  const range = `${formatClock(start, hour12)} to ${formatClock(end, hour12)}`
+  const len = windowLengthMinutes(start, end)
+  if (len === 0) return range
+  const overnight = end < start ? ', overnight' : ''
+  return `${range} (${formatDuration(len)}${overnight})`
+}
+
+/** "tonight at 11:00 PM", "today at 1:00 AM", "tomorrow at 1:00 AM",
+ *  "Friday at 11:00 PM". */
+export function formatOpensAt(date: Date, now: Date, hour12?: boolean): string {
+  const clock = clockOf(date, hour12)
+  const diff = dayDiff(date, now)
+  if (diff === 0) return `${date.getHours() >= 17 ? 'tonight' : 'today'} at ${clock}`
+  if (diff === 1) return `tomorrow at ${clock}`
+  if (diff > 1 && diff < 7) {
+    return `${new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(date)} at ${clock}`
+  }
+  const day = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date)
+  return `${day} at ${clock}`
+}
+
+/** "today at 12:41 AM", "yesterday at 9:05 PM" — for past moments. */
+export function formatDayTime(date: Date, now: Date, hour12?: boolean): string {
+  const clock = clockOf(date, hour12)
+  const diff = dayDiff(date, now)
+  if (diff === 0) return `today at ${clock}`
+  if (diff === -1) return `yesterday at ${clock}`
+  const day = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date)
+  return `${day} at ${clock}`
+}
+
+/** "at 11:00 PM" / "tomorrow at 1:00 AM" — reads after "start downloading". */
+function startsPhrase(date: Date, now: Date, hour12?: boolean): string {
+  return formatOpensAt(date, now, hour12).replace(/^tonight /, '')
+}
+
+function parseIso(iso: string | undefined): Date | null {
+  if (!iso) return null
+  const t = Date.parse(iso)
+  return Number.isFinite(t) ? new Date(t) : null
+}
+
+function minuteOfDay(d: Date): number {
+  return d.getHours() * 60 + d.getMinutes()
+}
+
+/** Is `now` inside the configured window? Mirrors Swift's half-open
+ *  [start, end) interval, overnight aware. Used only for wording while the
+ *  gate says "watching" (Swift reports the highest-priority hold only). */
+export function isInsideWindow(start: number, end: number, now: Date): boolean {
+  const m = minuteOfDay(now)
+  if (start === end) return false
+  return start < end ? m >= start && m < end : m >= start || m < end
+}
+
+function formatGB(bytes: number | undefined): string | null {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return null
+  const gb = bytes / 1_073_741_824
+  if (gb >= 10 || Math.round(gb) === gb) return `${Math.round(gb)} GB`
+  return `${gb.toFixed(1)} GB`
+}
+
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? ''
+  if (names.length === 2) return `${names[0]} and ${names[1]}`
+  return `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`
+}
+
+// ─── Counting ──────────────────────────────────────────────────────────────
+export function countDownloads(videos: Record<string, Video[]>): { pending: number; active: number; failed: number } {
+  let pending = 0, active = 0, failed = 0
+  for (const list of Object.values(videos)) {
+    for (const v of list) {
+      if (v.downloadState === 'downloading') { pending++; active++ }
+      else if (v.downloadState === 'queued') pending++
+      else if (v.downloadState === 'error') failed++
+    }
+  }
+  return { pending, active, failed }
+}
+
+// ─── Gate description (R2 status card + R3 chip) ───────────────────────────
+function failedLabelFor(failed: number): string | null {
+  return failed > 0 ? `${failed} failed` : null
+}
+
+function describeOpen(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
+  const closes = parseIso(gate.closesAt)
+  const failedLabel = failedLabelFor(ctx.failed)
+
+  if (ctx.pending > 0) {
+    const n = ctx.pending
+    let tail = ''
+    if (closes) tail = ` The window closes at ${clockOf(closes, ctx.hour12)}.`
+    else if (!gate.scheduleEnabled) tail = ' Downloads can run any time, except while a video is playing.'
+    return {
+      tone: 'accent',
+      title: 'Downloading now',
+      body: `${n} ${plural(n, 'video', 'videos')} left.${tail}`,
+      chip: { text: `Downloading · ${n} left`, icon: 'spinner' },
+      failedLabel,
+    }
+  }
+  if (!gate.scheduleEnabled) {
+    return {
+      tone: 'neutral',
+      title: 'Downloads can run any time',
+      body: 'They still pause whenever someone is watching a video.',
+      chip: null,
+      failedLabel,
+    }
+  }
+  return {
+    tone: 'success',
+    title: 'All caught up',
+    body: 'Nothing is waiting. LocalTube checks your channels for new videos when it opens and when each download window starts.',
+    chip: null,
+    failedLabel,
+  }
+}
+
+/** Compact start time for the chip: "11 PM", "tomorrow 1 AM", "Fri 11 PM". */
+function chipStart(opens: Date, now: Date, hour12?: boolean): string {
+  const clock = clockShortOf(opens, hour12)
+  const diff = dayDiff(opens, now)
+  if (diff <= 0) return clock
+  if (diff === 1) return `tomorrow ${clock}`
+  if (diff < 7) return `${new Intl.DateTimeFormat(undefined, { weekday: 'short' }).format(opens)} ${clock}`
+  return `${new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(opens)} ${clock}`
+}
+
+function describeOutside(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  const opens = parseIso(gate.opensAt) ?? parseIso(gate.nextOpensAt)
+  const failedLabel = failedLabelFor(ctx.failed)
+  if (ctx.pending > 0) {
+    const n = ctx.pending
+    const noun = plural(n, 'video', 'videos')
+    if (!opens) {
+      return {
+        tone: 'neutral',
+        title: 'Waiting for the next download window',
+        body: `${n} ${noun} will start downloading at the next scheduled time.`,
+        chip: { text: `${n} waiting`, icon: 'moon' },
+        failedLabel,
+      }
+    }
+    const tonight = dayDiff(opens, now) === 0 && opens.getHours() >= 17
+    return {
+      tone: 'neutral',
+      title: tonight ? "Waiting for tonight's window" : 'Waiting for the next download window',
+      body: `${n} ${noun} will start downloading ${startsPhrase(opens, now, ctx.hour12)}.`,
+      chip: { text: `${n} waiting · starts ${chipStart(opens, now, ctx.hour12)}`, icon: 'moon' },
+      failedLabel,
+    }
+  }
+  return {
+    tone: 'neutral',
+    title: opens ? `Next download window: ${formatOpensAt(opens, now, ctx.hour12)}` : 'Waiting for the next download window',
+    body: 'Nothing is waiting right now.',
+    chip: null,
+    failedLabel,
+  }
+}
+
+function describeWatching(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  const failedLabel = failedLabelFor(ctx.failed)
+  let body = 'Downloads continue on their own when playback stops.'
+  if (gate.scheduleEnabled) {
+    if (isInsideWindow(gate.windowStartMinute, gate.windowEndMinute, now)) {
+      body = `Downloads continue on their own when playback stops, until ${formatClock(gate.windowEndMinute, ctx.hour12)}.`
+    } else {
+      const next = parseIso(gate.nextOpensAt)
+      if (next) body = `The next download window starts ${formatOpensAt(next, now, ctx.hour12)}.`
+    }
+  }
+  return {
+    tone: 'blue',
+    title: 'Paused while a video is playing',
+    body,
+    chip: ctx.pending > 0 ? { text: 'Paused while watching', icon: 'pause' } : null,
+    failedLabel,
+  }
+}
+
+function describeLibrary(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
+  const where = gate.volumeName ? `"${gate.volumeName}"` : 'the library folder'
+  return {
+    tone: 'amber',
+    title: 'Library folder not found',
+    body: `Downloads are paused until LocalTube can reach ${where}.`,
+    chip: { text: 'Library folder not found', icon: 'warning' },
+    failedLabel: failedLabelFor(ctx.failed),
+    action: { label: 'Locate Library…', kind: 'chooseLibraryFolder' },
+  }
+}
+
+function describeDependencies(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
+  const names = gate.missing && gate.missing.length > 0 ? gate.missing : []
+  const what = names.length > 0 ? joinNames(names) : 'its download tools'
+  const them = names.length === 1 ? 'it' : 'them'
+  return {
+    tone: 'amber',
+    title: 'Download tools needed',
+    body: `LocalTube needs ${what} to download videos, and can't find ${them}.`,
+    chip: { text: 'Download tools missing', icon: 'warning' },
+    failedLabel: failedLabelFor(ctx.failed),
+    action: { label: 'Check Again', kind: 'checkDependencies' },
+  }
+}
+
+function describeLowDisk(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
+  const free = formatGB(gate.freeBytes)
+  const where = gate.volumeName ? ` on "${gate.volumeName}"` : ''
+  const lead = free ? `Only ${free} free${where}.` : `Free space is low${where}.`
+  return {
+    tone: 'amber',
+    title: 'Not enough free space',
+    body: `${lead} Downloads are paused and will resume on their own when there is room.`,
+    chip: ctx.pending > 0 ? { text: 'Low disk space · paused', icon: 'warning' } : null,
+    failedLabel: failedLabelFor(ctx.failed),
+  }
+}
+
+/**
+ * The one place that decides what the status card and the top-bar chip say.
+ * `gate.kind` is already priority-resolved by Swift (watching > library >
+ * dependencies > disk > window), so this is a straight mapping.
+ */
+export function describeGate(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  const kind: DownloadGateKind = gate.kind
+  switch (kind) {
+    case 'open':
+      return describeOpen(gate, ctx)
+    case 'outsideWindow':
+      return describeOutside(gate, ctx, now)
+    case 'watching':
+      return describeWatching(gate, ctx, now)
+    case 'libraryUnavailable':
+      return describeLibrary(gate, ctx)
+    case 'dependencies':
+      return describeDependencies(gate, ctx)
+    case 'lowDisk':
+      return describeLowDisk(gate, ctx)
+    default: {
+      // A newer Swift build may add a kind this bundle has never heard of:
+      // fall back to Swift's own English sentence instead of throwing.
+      const unreachable: never = kind
+      void unreachable
+      return {
+        tone: 'neutral',
+        title: 'Downloads',
+        body: gate.reason || 'Downloads are managed automatically.',
+        chip: ctx.pending > 0 ? { text: `${ctx.pending} waiting`, icon: 'dots' } : null,
+        failedLabel: failedLabelFor(ctx.failed),
+      }
+    }
+  }
+}
+
+/** Placeholder description before the first gate payload has arrived. */
+export function describeUnknownGate(ctx: GateContext): GateDescription {
+  return {
+    tone: 'neutral',
+    title: ctx.pending > 0 ? 'Downloads are queued' : 'No downloads waiting',
+    body: ctx.pending > 0
+      ? `${ctx.pending} ${plural(ctx.pending, 'video', 'videos')} will download automatically.`
+      : 'Videos you add will download automatically.',
+    chip: ctx.pending > 0 ? { text: `${ctx.pending} waiting`, icon: 'dots' } : null,
+    failedLabel: failedLabelFor(ctx.failed),
+  }
+}
+
+// ─── Window validation (Settings) ──────────────────────────────────────────
+export interface WindowValidation {
+  level: 'error' | 'warning' | 'info'
+  message: string
+}
+
+export function validateWindow(start: number, end: number): WindowValidation | null {
+  if (start === end) {
+    return { level: 'error', message: "Start and end can't be the same time." }
+  }
+  const len = windowLengthMinutes(start, end)
+  if (len < 60) {
+    return { level: 'warning', message: "That's a short window. Large videos may take several nights to finish." }
+  }
+  if (len >= 12 * 60) {
+    return { level: 'info', message: "That's a long window. Downloads may still be running in the evening." }
+  }
+  return null
+}
+
+/** 48 options, 30-minute steps from 12:00 AM (value = minutes after midnight). */
+export function windowOptions(hour12?: boolean): { value: number; label: string }[] {
+  const out: { value: number; label: string }[] = []
+  for (let m = 0; m < MINUTES_PER_DAY; m += 30) out.push({ value: m, label: formatClock(m, hour12) })
+  return out
+}
+
+/** Snap an arbitrary minute value to the 30-minute grid so a stored 23:15
+ *  still has a matching <option>. */
+export function snapToHalfHour(minutes: number): number {
+  const m = ((Math.round(minutes / 30) * 30) % MINUTES_PER_DAY + MINUTES_PER_DAY) % MINUTES_PER_DAY
+  return m
+}
+
+// ─── Per-item wording (R4) ─────────────────────────────────────────────────
+export interface ItemStatus {
+  tone: StatusTone
+  /** Headline: "Downloading · 42%", "Starts at 11:00 PM", ... */
+  label: string
+  /** Small second line ("Will continue automatically", failure reason). */
+  detail?: string
+  icon: StatusIcon
+  /** 0...1 when a progress bar belongs on the item. */
+  progress?: number
+  /** Darkness of the overlay on top of the thumbnail (0...1). */
+  overlay: number
+}
+
+function percent(p: number): number {
+  return Math.max(0, Math.min(100, Math.round((Number.isFinite(p) ? p : 0) * 100)))
+}
+
+/** Plain-language reason for a failed video, from Swift's failure kind. */
+export function failureReason(video: Pick<Video, 'downloadErrorKind' | 'downloadError' | 'attemptCount'>): string {
+  switch (video.downloadErrorKind) {
+    case 'permanent':
+      return 'This video is not available on YouTube (private, removed or restricted).'
+    case 'scheduled':
+      return "This video hasn't been released yet. LocalTube will check again later."
+    case 'rateLimited':
+      return 'YouTube is limiting downloads right now. LocalTube will try again later.'
+    case 'environment':
+      return "LocalTube couldn't save the file (the disk is full or the library folder is missing)."
+    case 'toolOutdated':
+      return 'The downloader (yt-dlp) may be out of date.'
+    case 'corrupt':
+      return 'The downloaded file was damaged, so it was discarded.'
+    case 'cancelled':
+      return 'This download was stopped.'
+    case 'transient':
+      return 'The download kept failing, possibly because of the connection.'
+    default:
+      return video.downloadError || 'Something went wrong while downloading.'
+  }
+}
+
+/** What happens next to a failed video: retried automatically or parked. */
+export function failureNextStep(video: Pick<Video, 'nextAttemptAt' | 'downloadErrorKind'>): string {
+  if (video.downloadErrorKind === 'cancelled') return 'Use Try again to download it.'
+  if (video.nextAttemptAt) return 'LocalTube will try again automatically.'
+  return 'LocalTube stopped trying. Use Try again when you are ready.'
+}
+
+/**
+ * Per-item wording and visuals. `gate` may be undefined before the first
+ * payload (older Swift build): items then read as plain "waiting".
+ * Returns null for ready videos (nothing to say).
+ */
+export function itemStatus(
+  video: Pick<Video, 'downloadState' | 'downloadProgress' | 'downloadError' | 'downloadErrorKind' | 'nextAttemptAt' | 'attemptCount'>,
+  gate: DownloadGateInfo | undefined,
+  now: Date = new Date(),
+  hour12?: boolean,
+): ItemStatus | null {
+  switch (video.downloadState) {
+    case 'ready':
+      return null
+    case 'downloading':
+      return {
+        tone: 'accent',
+        label: `Downloading · ${percent(video.downloadProgress)}%`,
+        icon: 'spinner',
+        progress: video.downloadProgress,
+        overlay: 0.55,
+      }
+    case 'error':
+      return {
+        tone: 'destructive',
+        label: "Couldn't download",
+        detail: failureReason(video),
+        icon: 'alert',
+        overlay: 0.78,
+      }
+    case 'queued':
+      return queuedStatus(video, gate, now, hour12)
+    default: {
+      const unreachable: never = video.downloadState
+      void unreachable
+      return null
+    }
+  }
+}
+
+function queuedStatus(
+  video: Pick<Video, 'downloadProgress'>,
+  gate: DownloadGateInfo | undefined,
+  now: Date,
+  hour12?: boolean,
+): ItemStatus {
+  const pct = percent(video.downloadProgress)
+  const hasPartial = pct > 0
+  const waiting: ItemStatus = { tone: 'neutral', label: 'Waiting in line', icon: 'dots', overlay: 0.35 }
+  if (!gate) return waiting
+
+  switch (gate.kind) {
+    case 'open':
+      return waiting
+    case 'outsideWindow': {
+      if (hasPartial) {
+        return { tone: 'blue', label: `Paused · ${pct}%`, detail: 'Will continue automatically', icon: 'pause', progress: video.downloadProgress, overlay: 0.45 }
+      }
+      const opens = parseIso(gate.opensAt) ?? parseIso(gate.nextOpensAt)
+      return {
+        tone: 'neutral',
+        label: opens ? `Starts ${startsPhrase(opens, now, hour12)}` : 'Starts at the next download window',
+        icon: 'clock',
+        overlay: 0.35,
+      }
+    }
+    case 'watching':
+      return hasPartial
+        ? { tone: 'blue', label: `Paused · ${pct}%`, detail: 'Will continue automatically', icon: 'pause', progress: video.downloadProgress, overlay: 0.45 }
+        : { tone: 'blue', label: 'Paused while watching', detail: 'Will continue automatically', icon: 'pause', overlay: 0.45 }
+    case 'dependencies':
+      return { tone: 'amber', label: 'Needs download tools', icon: 'warning', overlay: 0.45 }
+    case 'lowDisk':
+      return { tone: 'amber', label: 'Paused · low disk space', icon: 'warning', overlay: 0.45 }
+    case 'libraryUnavailable':
+      return { tone: 'amber', label: 'Paused · library folder not found', icon: 'warning', overlay: 0.45 }
+    default: {
+      const unreachable: never = gate.kind
+      void unreachable
+      return waiting
+    }
+  }
+}
+
+// ─── Admin summary lines ───────────────────────────────────────────────────
+/** "12 ready · 3 waiting · 1 failed" (zero parts omitted). */
+export function readinessSummary(ready: number, pending: number, failed: number): string {
+  const parts = [`${ready} ready`]
+  if (pending > 0) parts.push(`${pending} waiting`)
+  if (failed > 0) parts.push(`${failed} failed`)
+  return parts.join(' · ')
+}
+
+// ─── Tone → colour (existing tokens only) ──────────────────────────────────
+export function toneColor(tone: StatusTone): string {
+  switch (tone) {
+    case 'accent': return 'var(--accent)'
+    case 'success': return 'var(--success)'
+    case 'blue': return 'var(--blue)'
+    case 'amber': return '#fbbf24'
+    case 'destructive': return 'var(--destructive)'
+    case 'neutral': return 'var(--text-secondary)'
+  }
+}

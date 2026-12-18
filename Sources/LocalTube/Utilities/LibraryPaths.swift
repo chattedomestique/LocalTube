@@ -8,7 +8,9 @@ import Foundation
 // path be under a different root?" goes through here so the rules live
 // in exactly one place.
 //
-// All functions are string-based and never touch the filesystem.
+// All functions are string-based and never touch the filesystem, except the
+// clearly marked deletion-safety helpers at the bottom, whose filesystem
+// access is injectable so they stay unit-testable.
 
 enum LibraryPaths {
 
@@ -83,5 +85,79 @@ enum LibraryPaths {
     /// could climb out of its parent directory.
     static func isSafeComponent(_ name: String) -> Bool {
         !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
+
+    // MARK: - Deletion safety (security SEC-03)
+
+    /// What a path is on disk, as far as deletion safety cares. `lstat`
+    /// semantics: a symlink is reported as `.symlink`, never as its target.
+    enum FileKind: Equatable, Sendable {
+        case regularFile, directory, symlink, other, missing
+    }
+
+    /// Default file-type probe (does not follow a final symlink).
+    static func fileKind(atPath path: String) -> FileKind {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let type = attrs[.type] as? FileAttributeType else { return .missing }
+        switch type {
+        case .typeRegular:      return .regularFile
+        case .typeDirectory:    return .directory
+        case .typeSymbolicLink: return .symlink
+        default:                return .other
+        }
+    }
+
+    /// Default symlink resolver for the parent directory.
+    static func resolvingSymlinks(_ path: String) -> String {
+        (path as NSString).resolvingSymlinksInPath
+    }
+
+    /// Purely lexical normalisation for the deletion check: absolute paths
+    /// only, `.`/`..`/duplicate separators collapsed, tilde expanded, and --
+    /// unlike `normalize` -- NEVER resolves symlinks (`standardizingPath` may,
+    /// which would make a link to a library file look like the file itself).
+    /// Returns "" for a relative path.
+    static func lexicalNormalize(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return "" }
+        var parts: [Substring] = []
+        for component in expanded.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." { if !parts.isEmpty { parts.removeLast() }; continue }
+            parts.append(component)
+        }
+        return "/" + parts.joined(separator: "/")
+    }
+
+    /// True only when removing `path` cannot take anything but one library
+    /// file with it: it lies strictly inside one of `roots` (not the root
+    /// itself), it is a regular file (no directory -- `removeItem` is
+    /// recursive -- and no symlink), and no directory above it escapes the
+    /// root through a symlink. `fileKind` and `resolve` are injectable so the
+    /// rules can be tested without touching a real disk.
+    static func isSafeToDelete(
+        path: String,
+        roots: [String],
+        fileKind: (String) -> FileKind = LibraryPaths.fileKind(atPath:),
+        resolve: (String) -> String = LibraryPaths.resolvingSymlinks
+    ) -> Bool {
+        guard !path.isEmpty, !path.contains("\0") else { return false }
+        let target = lexicalNormalize(path)
+        guard target != "/", !target.isEmpty else { return false }
+        // Lexical containment, strictly below a root.
+        let validRoots = roots.map(lexicalNormalize).filter { !$0.isEmpty && $0 != "/" }
+        guard let root = validRoots
+            .filter({ target.hasPrefix($0 + "/") })
+            .max(by: { $0.count < $1.count }) else { return false }
+        // Only a regular file. A directory would be removed recursively and
+        // a symlink would hide what is really being deleted.
+        guard fileKind(target) == .regularFile else { return false }
+        // Physical containment: a symlinked channel folder must not let a
+        // lexically-inside path point outside the library.
+        let parent = (target as NSString).deletingLastPathComponent
+        let resolvedParent = lexicalNormalize(resolve(parent))
+        let resolvedRoot = lexicalNormalize(resolve(root))
+        guard !resolvedParent.isEmpty, !resolvedRoot.isEmpty, resolvedRoot != "/" else { return false }
+        return resolvedParent == resolvedRoot || resolvedParent.hasPrefix(resolvedRoot + "/")
     }
 }

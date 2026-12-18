@@ -1,6 +1,8 @@
-import { memo, useLayoutEffect, useRef } from 'react'
+import { memo, useLayoutEffect, useRef, type ReactNode } from 'react'
 import type { Video } from '../types'
 import { thumbUrl } from '../utils'
+import { useAppStore } from '../store'
+import DownloadBadge from './DownloadBadge'
 
 /**
  * Thumbnail with an eager off-thread decode on mount.
@@ -73,6 +75,12 @@ interface Props {
   onAddToQueue?: () => void
 }
 
+/** Props for the shared card body: `Props` plus the download status overlay
+    that only parent-facing surfaces ever pass. */
+interface BodyProps extends Props {
+  statusOverlay?: ReactNode
+}
+
 function formatDuration(seconds: number): string {
   if (!seconds || seconds <= 0) return ''
   const total = Math.floor(seconds)
@@ -85,23 +93,19 @@ function formatDuration(seconds: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
-function VideoCard({
+function VideoCardBody({
   video,
   isEditorMode,
-  isActiveDownload,
   isFavorite,
   showAddToQueue,
   isInQueue,
   onPlay,
   onDelete,
-  onRetry,
   onToggleFavorite,
   onAddToQueue,
-}: Props) {
+  statusOverlay,
+}: BodyProps) {
   const isReady = video.downloadState === 'ready'
-  const isDownloading = video.downloadState === 'downloading' || isActiveDownload
-  const isQueued = video.downloadState === 'queued'
-  const isError = video.downloadState === 'error'
   const hasIssue = !isReady
   const duration = formatDuration(video.durationSeconds)
   const resume = video.resumePositionSeconds > 5
@@ -118,7 +122,6 @@ function VideoCard({
         background: 'rgba(22,22,27,0.95)',
         border: '0.5px solid rgba(255,255,255,0.13)',
         cursor: isReady ? 'pointer' : 'default',
-        opacity: hasIssue ? 0.4 : 1,
         position: 'relative',
         boxShadow: '0 4px 16px rgba(0,0,0,0.35), 0 1px 4px rgba(0,0,0,0.2)',
       }}
@@ -157,125 +160,9 @@ function VideoCard({
           </div>
         )}
 
-        {/* Downloading overlay */}
-        {(isDownloading || isQueued) && (
-          <div style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'rgba(0,0,0,0.55)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 8,
-          }}>
-            {isQueued ? (
-              <>
-                <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
-                  <circle cx="12" cy="12" r="9" stroke="rgba(255,255,255,0.3)" strokeWidth="2" />
-                  <path d="M8 12h8M12 8v8" stroke="rgba(255,255,255,0.6)" strokeWidth="2" strokeLinecap="round" />
-                </svg>
-                <span style={{ fontSize: 16, color: 'rgba(255,255,255,0.6)', fontWeight: 600 }}>
-                  Queued
-                </span>
-              </>
-            ) : (
-              <>
-                <svg className="spinner" width="42" height="42" viewBox="0 0 28 28" fill="none">
-                  <circle cx="14" cy="14" r="11" stroke="rgba(255,255,255,0.15)" strokeWidth="2.5" />
-                  <path d="M14 3A11 11 0 0 1 25 14" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" />
-                </svg>
-                <div style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: 4,
-                }}>
-                  <span style={{ fontSize: 16, color: 'rgba(255,255,255,0.7)', fontWeight: 600 }}>
-                    {Math.round(video.downloadProgress * 100)}%
-                  </span>
-                  <div style={{
-                    width: 120,
-                    height: 5,
-                    background: 'rgba(255,255,255,0.15)',
-                    borderRadius: 2,
-                    overflow: 'hidden',
-                  }}>
-                    <div style={{
-                      height: '100%',
-                      width: '100%',
-                      transformOrigin: 'left center',
-                      transform: `scaleX(${video.downloadProgress})`,
-                      background: 'linear-gradient(90deg, var(--accent), var(--accent-hover))',
-                      borderRadius: 2,
-                      transition: 'transform 300ms ease',
-                    }} />
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* Error overlay — now surfaces the actual error text so parents
-            can debug why a download failed (was just a generic icon). */}
-        {isError && (
-          <div style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'rgba(0,0,0,0.78)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 10,
-            padding: 14,
-          }}>
-            <div style={{
-              width: 44,
-              height: 44,
-              borderRadius: '50%',
-              background: 'rgba(248,113,113,0.2)',
-              border: '1px solid rgba(248,113,113,0.4)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              flexShrink: 0,
-            }}>
-              <svg width="22" height="22" viewBox="0 0 16 16" fill="none">
-                <path d="M8 4V8" stroke="#f87171" strokeWidth="1.5" strokeLinecap="round" />
-                <circle cx="8" cy="11" r="0.75" fill="#f87171" />
-              </svg>
-            </div>
-            {video.downloadError && (
-              <div
-                title={video.downloadError}
-                style={{
-                  fontSize: 11,
-                  color: '#fca5a5',
-                  textAlign: 'center',
-                  lineHeight: 1.4,
-                  display: '-webkit-box',
-                  WebkitLineClamp: 3,
-                  WebkitBoxOrient: 'vertical',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  maxWidth: '100%',
-                }}
-              >
-                {video.downloadError}
-              </div>
-            )}
-            {onRetry && (
-              <button
-                className="lt-btn-retry"
-                onClick={(e) => { e.stopPropagation(); onRetry?.() }}
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        )}
+        {/* Download status — parent-facing surfaces only (R4). The child
+            viewer never gets an overlay (the card is not rendered at all). */}
+        {statusOverlay}
 
         {/* Add-to-queue button — top-right. Edit layer only (adults
             curate). Shows + normally, ✓ when the video is already in
@@ -434,7 +321,7 @@ function VideoCard({
         )}
 
         {/* Editor delete overlay */}
-        {isEditorMode && onDelete && (
+        {isEditorMode && onDelete && isReady && (
           <div className="lt-editor-overlay" style={{
             position: 'absolute',
             inset: 0,
@@ -479,7 +366,7 @@ function VideoCard({
         <p style={{
           fontSize: 17,
           fontWeight: 500,
-          color: 'var(--text-primary)',
+          color: hasIssue ? 'var(--text-secondary)' : 'var(--text-primary)',
           lineHeight: 1.35,
           letterSpacing: '-0.01em',
           margin: 0,
@@ -499,6 +386,45 @@ function VideoCard({
       </div>
     </div>
   )
+}
+
+/** Not-ready video. Only the parent (Admin or the profile edit layer) gets
+ *  to see a download state; for the child viewer nothing is rendered, so no
+ *  progress, failure or "waiting" text ever reaches the family TV. This is
+ *  the only part of the card that reads the store, so ready cards keep their
+ *  custom memo comparator. */
+function PendingVideoCard(props: Props) {
+  const { state } = useAppStore()
+  const { downloadGate: gate } = state
+  const parentView = props.isEditorMode || state.appMode === 'editor' || (state.isEditing && !!state.activeProfileId)
+  if (!parentView) return null
+
+  // `isActiveDownload` can lag a pause by a tick; only believe it while the
+  // gate is open (or unknown on an older Swift build).
+  const live = props.isActiveDownload === true
+    && props.video.downloadState === 'queued'
+    && (!gate || gate.kind === 'open')
+  const video: Video = live ? { ...props.video, downloadState: 'downloading' } : props.video
+
+  return (
+    <VideoCardBody
+      {...props}
+      video={video}
+      statusOverlay={(
+        <DownloadBadge
+          video={video}
+          gate={gate}
+          onRetry={props.onRetry}
+          onRemove={props.onDelete}
+        />
+      )}
+    />
+  )
+}
+
+function VideoCard(props: Props) {
+  if (props.video.downloadState !== 'ready') return <PendingVideoCard {...props} />
+  return <VideoCardBody {...props} />
 }
 
 // Only re-render when the video data itself or editor/active state changes.

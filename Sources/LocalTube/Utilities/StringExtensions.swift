@@ -3,9 +3,16 @@ import Foundation
 extension String {
     /// Converts a display name to a filesystem-safe folder name.
     /// e.g. "Cocomelon 🎵" → "cocomelon"
+    ///
+    /// Ordinary titles (<= 50 characters) keep exactly the output they always
+    /// had, because channel folder names derived from them are persisted. The
+    /// hardening below only touches edge cases: NFC input, a UTF-8 byte
+    /// budget, and a hyphen left dangling by the length cut.
     func slugified() -> String {
+        // NFC first so "e + combining acute" and "é" are the same input.
+        let normalized = self.precomposedStringWithCanonicalMapping
         // Decompose unicode, remove non-ASCII
-        let decomposed = self.applyingTransform(.toLatin, reverse: false)?.applyingTransform(.stripCombiningMarks, reverse: false) ?? self
+        let decomposed = normalized.applyingTransform(.toLatin, reverse: false)?.applyingTransform(.stripCombiningMarks, reverse: false) ?? normalized
         let lowered = decomposed.lowercased()
         // Keep alphanumeric, replace everything else with hyphens
         let cleaned = lowered.unicodeScalars
@@ -17,29 +24,68 @@ extension String {
             .components(separatedBy: "-")
             .filter { !$0.isEmpty }
             .joined(separator: "-")
-        // Limit length
-        let maxLen = 50
-        if collapsed.count > maxLen {
-            return String(collapsed.prefix(maxLen))
-        }
-        return collapsed.isEmpty ? "channel" : collapsed
+        // Limit length: 50 characters, then a UTF-8 byte budget. Non-ASCII
+        // letters can survive transliteration (e.g. "ß", "ʿ"), so characters
+        // alone do not bound the file name. 200 bytes + "-<uuid8>" (9) +
+        // ".mp4" (4) + yt-dlp's ".f137.mp4.part" (14) stays under APFS's
+        // 255-byte name limit with room to spare.
+        let maxChars = 50
+        let maxBytes = 200
+        var limited = collapsed.count > maxChars ? String(collapsed.prefix(maxChars)) : collapsed
+        while limited.utf8.count > maxBytes { limited.removeLast() }
+        // The cut can land right after a hyphen; never end (or start) a name
+        // with a hyphen, dot or space.
+        let trimSet = CharacterSet(charactersIn: "-. ")
+        limited = limited.trimmingCharacters(in: trimSet)
+        return limited.isEmpty ? "channel" : limited
     }
 
-    /// Extracts a YouTube video ID from a YouTube URL.
+    /// True for a well-formed YouTube video id: exactly 11 bytes of
+    /// `[A-Za-z0-9_-]`. The single allowlist for ids that reach file names,
+    /// URLs and process arguments (security SEC-04).
+    static func isValidYouTubeVideoId(_ candidate: String) -> Bool {
+        let bytes = candidate.utf8
+        guard bytes.count == 11 else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        }
+    }
+
+    /// True for a YouTube channel reference the app is willing to turn into a
+    /// URL: a `UC…` channel id (24 characters) or an `@handle` / bare handle
+    /// of 3-30 characters from `[A-Za-z0-9._-]`. Must start with a letter,
+    /// digit or underscore so it can never look like a command-line flag.
+    static func isValidYouTubeChannelRef(_ candidate: String) -> Bool {
+        var bytes = Array(candidate.utf8)
+        if bytes.first == 64 { bytes.removeFirst() }          // optional "@"
+        guard bytes.count >= 3, bytes.count <= 30 else { return false }
+        guard let first = bytes.first,
+              (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+        else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || b == 45 || b == 46 || b == 95
+        }
+    }
+
+    var isValidYouTubeVideoId: Bool { String.isValidYouTubeVideoId(self) }
+    var isValidYouTubeChannelRef: Bool { String.isValidYouTubeChannelRef(self) }
+
+    /// Extracts a YouTube video ID from a YouTube URL. Returns nil unless the
+    /// candidate is a well-formed id (see `isValidYouTubeVideoId`).
     var youtubeVideoId: String? {
         // Handles: youtu.be/ID, youtube.com/watch?v=ID, youtube.com/shorts/ID
-        if let url = URL(string: self) {
-            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            if let v = components?.queryItems?.first(where: { $0.name == "v" })?.value {
-                return v
-            }
-            let pathComponents = url.pathComponents
-            if pathComponents.count >= 2 {
-                let last = pathComponents.last ?? ""
-                let secondLast = pathComponents[pathComponents.count - 2]
-                if secondLast == "shorts" || url.host == "youtu.be" {
-                    return last
-                }
+        guard let url = URL(string: self) else { return nil }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        if let v = components?.queryItems?.first(where: { $0.name == "v" })?.value {
+            return String.isValidYouTubeVideoId(v) ? v : nil
+        }
+        let pathComponents = url.pathComponents
+        if pathComponents.count >= 2 {
+            let last = pathComponents.last ?? ""
+            let secondLast = pathComponents[pathComponents.count - 2]
+            if secondLast == "shorts" || url.host == "youtu.be" {
+                return String.isValidYouTubeVideoId(last) ? last : nil
             }
         }
         return nil

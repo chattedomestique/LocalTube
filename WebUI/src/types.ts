@@ -19,6 +19,14 @@ export interface Video {
   downloadState: DownloadState
   downloadProgress: number
   downloadError?: string
+  /** Swift `DownloadFailureKind` raw value (permanent, scheduled, transient,
+      rateLimited, environment, toolOutdated, corrupt, cancelled). Open string
+      so a newer Swift build never breaks an older bundle. */
+  downloadErrorKind?: string
+  /** ISO time of the next automatic retry. Absent on a failed video = parked
+      (only the admin's "Try again" re-queues it). */
+  nextAttemptAt?: string
+  attemptCount?: number
   sortOrder: number
 }
 
@@ -47,6 +55,50 @@ export interface AppSettings {
   editorAutoLockMinutes: number
   downloadQuality: DownloadQuality | string
   checkDepsOnLaunch?: boolean
+  // Download schedule (PLAN §3.4). All optional so a settings payload from an
+  // older Swift build still type-checks; Swift supplies the defaults.
+  /** Only download inside the window below (default true). */
+  downloadScheduleEnabled?: boolean
+  /** Minutes after local midnight, 0..<1440 (default 1380 = 11:00 PM). */
+  downloadWindowStartMinute?: number
+  /** Minutes after local midnight, 0..<1440 (default 240 = 4:00 AM). */
+  downloadWindowEndMinute?: number
+  /** Hold a power assertion while videos are waiting (default true). */
+  keepAwakeWhileQueued?: boolean
+  /** Stop downloading when free space drops below this (default 5, 1...500). */
+  minFreeDiskGB?: number
+}
+
+// ─── Download gate (PLAN §3.4 — Swift-defined wire contract) ───────────────
+export type DownloadGateKind =
+  | 'open'
+  | 'outsideWindow'
+  | 'watching'
+  | 'libraryUnavailable'
+  | 'dependencies'
+  | 'lowDisk'
+
+export interface DownloadGateInfo {
+  kind: DownloadGateKind
+  /** English fallback sentence from Swift. */
+  reason: string
+  /** ISO 8601 timestamps. */
+  closesAt?: string
+  opensAt?: string
+  nextOpensAt?: string
+  graceEndsAt?: string
+  lastFinishedAt?: string
+  scheduleEnabled: boolean
+  windowStartMinute: number
+  windowEndMinute: number
+  pending: number
+  active: number
+  failed: number
+  /** kind === 'dependencies': e.g. ["yt-dlp", "ffmpeg"]. */
+  missing?: string[]
+  freeBytes?: number
+  neededBytes?: number
+  volumeName?: string
 }
 
 export interface Profile {
@@ -147,6 +199,9 @@ export interface AppState {
   }
   /** Queue entries still waiting for / holding a download slot. */
   pendingDownloadCount?: number
+  /** Whether downloads may run right now, and why not. Absent until the
+      first payload from a Swift build that has the download gate. */
+  downloadGate?: DownloadGateInfo
   // editorRemainingSeconds removed with the auto-lock timer in the
   // editing-model redesign. Kept on the wire payload as a constant 0
   // for transitional safety; not exposed in the React state shape.
@@ -209,6 +264,7 @@ export type BridgeEvent =
   | { type: 'videosUpserted';    payload: { channelId: string; videos: Video[] } }
   | { type: 'videoRemoved';      payload: { videoId: string } }
   | { type: 'settingsUpdated';   payload: { settings: AppSettings } }
+  | { type: 'downloadGateChanged'; payload: DownloadGateInfo }
   | { type: 'appModeChanged';    payload: { appMode: AppMode } }
   // Profile diff events
   | { type: 'profileUpserted';   payload: { profile: Profile } }

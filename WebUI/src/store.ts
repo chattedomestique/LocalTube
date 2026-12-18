@@ -25,6 +25,11 @@ const defaultState: AppState = {
     editorAutoLockMinutes: 15,
     downloadQuality: 'best',
     checkDepsOnLaunch: true,
+    downloadScheduleEnabled: true,
+    downloadWindowStartMinute: 1380, // 11:00 PM
+    downloadWindowEndMinute: 240,    // 4:00 AM
+    keepAwakeWhileQueued: true,
+    minFreeDiskGB: 5,
   },
   dependencyStatus: {
     ytDlp: false,
@@ -32,6 +37,7 @@ const defaultState: AppState = {
   },
   activeDownload: undefined,
   pendingDownloadCount: 0,
+  downloadGate: undefined,
   syncingChannelIds: [],
   isEditing: false,
   profiles: [],
@@ -110,6 +116,15 @@ interface FullState {
   libraryUI: LibraryUIState
 }
 
+/** True when a progress tick must be ignored: the video is merely queued
+ *  (paused / waiting) and the download gate is known to be closed. With no
+ *  gate yet (older Swift build) progress is always applied. */
+function isStaleProgress(app: AppState, video: Video): boolean {
+  return video.downloadState === 'queued'
+    && app.downloadGate !== undefined
+    && app.downloadGate.kind !== 'open'
+}
+
 function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
   switch (event.type) {
     case 'stateUpdate': {
@@ -137,6 +152,9 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
         const list = videos[channelId]
         const idx = list.findIndex(v => v.id === videoId)
         if (idx !== -1) {
+          // Late progress after a pause must not flip a queued video back
+          // to 'downloading' (PS-21).
+          if (isStaleProgress(app, list[idx])) continue
           found = true
           const updated = [...list]
           updated[idx] = {
@@ -169,6 +187,7 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
           const list = videos[channelId]
           const idx = list.findIndex(v => v.id === videoId)
           if (idx !== -1) {
+            if (isStaleProgress(app, list[idx])) continue
             anyFound = true
             // Only clone the channel array once per channel
             if (list === app.videos[channelId]) {
@@ -285,6 +304,9 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
         profileFavorites[pid] = app.profileFavorites[pid].filter(id => id !== videoId)
       }
       return { ...app, videos, playlistVideos, profileFavorites }
+    }
+    case 'downloadGateChanged': {
+      return { ...app, downloadGate: event.payload }
     }
     case 'settingsUpdated': {
       return { ...app, settings: { ...app.settings, ...event.payload.settings } }

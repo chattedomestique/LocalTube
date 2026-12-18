@@ -56,18 +56,46 @@ struct AppSettings: Codable, Sendable {
     /// switch, and (b) heal stale absolute paths when the folder moves.
     var knownLibraryRoots: [String]
 
+    // MARK: Download schedule (PLAN_2026-12 §3.4)
+    /// When false the gate is open at any hour (it is still closed while watching).
+    var downloadScheduleEnabled: Bool
+    /// Window start / end as minutes after local midnight. The pair is always
+    /// valid (both in 0..<1440 and different); anything else resets BOTH.
+    var downloadWindowStartMinute: Int
+    var downloadWindowEndMinute: Int
+    /// Hold a power assertion while videos are waiting so the Mac does not
+    /// idle-sleep through the window.
+    var keepAwakeWhileQueued: Bool
+    /// Downloads pause below this much free space (1...500 GB).
+    var minFreeDiskGB: Int
+
+    static let defaultWindowStartMinute = 23 * 60
+    static let defaultWindowEndMinute = 4 * 60
+    static let defaultMinFreeDiskGB = 5
+    static let minFreeDiskGBRange = 1...500
+
     init(
         downloadFolderPath: String? = nil,
         editorAutoLockMinutes: Int = 10,
         checkDepsOnLaunch: Bool = true,
         downloadQuality: DownloadQuality = .best,
-        knownLibraryRoots: [String] = []
+        knownLibraryRoots: [String] = [],
+        downloadScheduleEnabled: Bool = true,
+        downloadWindowStartMinute: Int = AppSettings.defaultWindowStartMinute,
+        downloadWindowEndMinute: Int = AppSettings.defaultWindowEndMinute,
+        keepAwakeWhileQueued: Bool = true,
+        minFreeDiskGB: Int = AppSettings.defaultMinFreeDiskGB
     ) {
         self.downloadFolderPath = downloadFolderPath
         self.editorAutoLockMinutes = editorAutoLockMinutes
         self.checkDepsOnLaunch = checkDepsOnLaunch
         self.downloadQuality = downloadQuality
         self.knownLibraryRoots = knownLibraryRoots
+        self.downloadScheduleEnabled = downloadScheduleEnabled
+        (self.downloadWindowStartMinute, self.downloadWindowEndMinute) =
+            Self.sanitizedWindow(start: downloadWindowStartMinute, end: downloadWindowEndMinute)
+        self.keepAwakeWhileQueued = keepAwakeWhileQueued
+        self.minFreeDiskGB = Self.clampedMinFreeDiskGB(minFreeDiskGB)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -76,6 +104,11 @@ struct AppSettings: Codable, Sendable {
         case checkDepsOnLaunch
         case downloadQuality
         case knownLibraryRoots
+        case downloadScheduleEnabled
+        case downloadWindowStartMinute
+        case downloadWindowEndMinute
+        case keepAwakeWhileQueued
+        case minFreeDiskGB
     }
 
     init(from decoder: Decoder) throws {
@@ -86,6 +119,13 @@ struct AppSettings: Codable, Sendable {
         let qualityRaw        = (try? c.decodeIfPresent(String.self, forKey: .downloadQuality)) ?? nil
         downloadQuality       = qualityRaw.flatMap(DownloadQuality.init(rawValue:)) ?? .best
         knownLibraryRoots     = (try? c.decodeIfPresent([String].self, forKey: .knownLibraryRoots)) ?? []
+        downloadScheduleEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .downloadScheduleEnabled)) ?? true
+        let startRaw          = (try? c.decodeIfPresent(Int.self, forKey: .downloadWindowStartMinute)) ?? Self.defaultWindowStartMinute
+        let endRaw            = (try? c.decodeIfPresent(Int.self, forKey: .downloadWindowEndMinute)) ?? Self.defaultWindowEndMinute
+        (downloadWindowStartMinute, downloadWindowEndMinute) = Self.sanitizedWindow(start: startRaw, end: endRaw)
+        keepAwakeWhileQueued  = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwakeWhileQueued)) ?? true
+        minFreeDiskGB         = Self.clampedMinFreeDiskGB(
+            (try? c.decodeIfPresent(Int.self, forKey: .minFreeDiskGB)) ?? Self.defaultMinFreeDiskGB)
         // The current root is always a known root.
         if let root = downloadFolderPath, !root.isEmpty, !knownLibraryRoots.contains(root) {
             knownLibraryRoots.append(root)
@@ -99,6 +139,50 @@ struct AppSettings: Codable, Sendable {
         try c.encode(checkDepsOnLaunch, forKey: .checkDepsOnLaunch)
         try c.encode(downloadQuality.rawValue, forKey: .downloadQuality)
         try c.encode(knownLibraryRoots, forKey: .knownLibraryRoots)
+        try c.encode(downloadScheduleEnabled, forKey: .downloadScheduleEnabled)
+        try c.encode(downloadWindowStartMinute, forKey: .downloadWindowStartMinute)
+        try c.encode(downloadWindowEndMinute, forKey: .downloadWindowEndMinute)
+        try c.encode(keepAwakeWhileQueued, forKey: .keepAwakeWhileQueued)
+        try c.encode(minFreeDiskGB, forKey: .minFreeDiskGB)
+    }
+
+    // MARK: - Download schedule helpers
+
+    /// An invalid pair (out of range, or start == end) resets BOTH minutes so
+    /// the window is never half-edited into something the parent did not pick.
+    private static func sanitizedWindow(start: Int, end: Int) -> (Int, Int) {
+        DownloadWindow(startMinute: start, endMinute: end) == nil
+            ? (defaultWindowStartMinute, defaultWindowEndMinute)
+            : (start, end)
+    }
+
+    private static func clampedMinFreeDiskGB(_ gb: Int) -> Int {
+        min(max(gb, minFreeDiskGBRange.lowerBound), minFreeDiskGBRange.upperBound)
+    }
+
+    /// The validated schedule (falls back to the default window if the
+    /// stored minutes were mutated into an invalid pair after init).
+    var downloadSchedule: DownloadSchedule {
+        DownloadSchedule(
+            enabled: downloadScheduleEnabled,
+            window: DownloadWindow(startMinute: downloadWindowStartMinute,
+                                   endMinute: downloadWindowEndMinute) ?? .default)
+    }
+
+    /// Free-space floor in bytes for the gate's low-disk hold.
+    var minFreeBytes: Int64 {
+        Int64(Self.clampedMinFreeDiskGB(minFreeDiskGB)) * 1_073_741_824
+    }
+
+    /// The five schedule keys exactly as the WebUI `AppSettings` type expects them.
+    var downloadScheduleBridgeFields: [String: Any] {
+        [
+            "downloadScheduleEnabled": downloadScheduleEnabled,
+            "downloadWindowStartMinute": downloadWindowStartMinute,
+            "downloadWindowEndMinute": downloadWindowEndMinute,
+            "keepAwakeWhileQueued": keepAwakeWhileQueued,
+            "minFreeDiskGB": minFreeDiskGB,
+        ]
     }
 
     /// Records `root` as a library location (current or historical).

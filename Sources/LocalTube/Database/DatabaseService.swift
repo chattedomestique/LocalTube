@@ -7,7 +7,31 @@ actor DatabaseService {
     private var db: OpaquePointer?
     static let shared = DatabaseService()
 
-    private init() {}
+    /// nil for `shared` (Application Support). Set only by the test seam.
+    private let customPath: String?
+    private let customBackupsDirectory: URL?
+    private let migrationTarget: Int
+
+    private init() {
+        customPath = nil
+        customBackupsDirectory = nil
+        migrationTarget = DatabaseMigrations.latestVersion
+    }
+
+    /// Test seam: a database at an explicit path (a temp file, or
+    /// ":memory:") that never touches Application Support. `backupsDirectory`
+    /// defaults to a "backups" folder next to the file. `migrateUpTo` caps the
+    /// schema version so a test can build a historical (e.g. v9) database and
+    /// reopen it later at the latest version.
+    init(path: String, backupsDirectory: URL? = nil, migrateUpTo: Int = DatabaseMigrations.latestVersion) {
+        customPath = path
+        customBackupsDirectory = backupsDirectory
+        migrationTarget = migrateUpTo
+    }
+
+    deinit {
+        if let handle = db { sqlite3_close(handle) }
+    }
 
     // MARK: - Setup
 
@@ -15,8 +39,8 @@ actor DatabaseService {
 
     func open() throws {
         if isOpen { return }
-        let dbURL = try AppSupportDirectory.databaseURL()
-        guard sqlite3_open(dbURL.path, &db) == SQLITE_OK else {
+        let dbPath = try customPath ?? AppSupportDirectory.databaseURL().path
+        guard sqlite3_open(dbPath, &db) == SQLITE_OK else {
             let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown"
             if let handle = db { sqlite3_close(handle) }
             db = nil
@@ -34,7 +58,7 @@ actor DatabaseService {
         // roll back to the previous build if this one misbehaves. A fresh
         // (version 0) database has nothing worth backing up.
         let onDisk = DatabaseMigrations.currentVersion(db: db)
-        if onDisk > 0 && onDisk < DatabaseMigrations.latestVersion {
+        if onDisk > 0 && onDisk < migrationTarget {
             do {
                 let url = try backupDatabase(label: "pre-migration-v\(onDisk)")
                 AppLogger.info("Database backed up before migration: \(url.path)")
@@ -44,8 +68,38 @@ actor DatabaseService {
             }
         }
 
-        try DatabaseMigrations.run(db: db)
+        try DatabaseMigrations.run(db: db, upTo: migrationTarget)
         isOpen = true
+    }
+
+    /// Closes the connection. Production never calls this (the app holds the
+    /// database for its whole life); tests use it to reopen a file at a
+    /// different schema version.
+    func close() {
+        if let handle = db { sqlite3_close(handle) }
+        db = nil
+        isOpen = false
+    }
+
+    /// Schema version currently on disk.
+    func schemaVersion() throws -> Int {
+        guard let db else { throw DatabaseError.openFailed("Not opened") }
+        return DatabaseMigrations.currentVersion(db: db)
+    }
+
+    private func resolveBackupsDirectory() throws -> URL {
+        if let dir = customBackupsDirectory {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        if let path = customPath {
+            let dir = path == ":memory:"
+                ? FileManager.default.temporaryDirectory.appendingPathComponent("localtube-db-backups", isDirectory: true)
+                : URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("backups", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+        return try AppSupportDirectory.backupsDirectory()
     }
 
     // MARK: - Backups
@@ -59,7 +113,7 @@ actor DatabaseService {
     @discardableResult
     func backupDatabase(label: String) throws -> URL {
         guard let db else { throw DatabaseError.openFailed("Not opened") }
-        let dir = try AppSupportDirectory.backupsDirectory()
+        let dir = try resolveBackupsDirectory()
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
@@ -323,12 +377,18 @@ actor DatabaseService {
 
     // MARK: - Videos
 
+    /// Column order is what `videoFromStatement` reads; keep them in sync.
+    private static let videoColumns = """
+    id, channel_id, youtube_video_id, title, local_file_path, thumbnail_path, \
+    downloaded_at, duration_seconds, resume_position_seconds, \
+    download_state, download_progress, download_error, sort_order, thumbnail_version, \
+    attempt_count, last_attempt_at, next_attempt_at, error_kind
+    """
+
     func fetchVideos(forChannelId channelId: UUID) throws -> [Video] {
         guard let db = db else { throw DatabaseError.openFailed("Not opened") }
         let sql = """
-        SELECT id, channel_id, youtube_video_id, title, local_file_path, thumbnail_path,
-               downloaded_at, duration_seconds, resume_position_seconds,
-               download_state, download_progress, download_error, sort_order, thumbnail_version
+        SELECT \(Self.videoColumns)
         FROM videos WHERE channel_id=? ORDER BY sort_order ASC, downloaded_at ASC;
         """
         var stmt: OpaquePointer?
@@ -347,11 +407,32 @@ actor DatabaseService {
 
     func insertVideo(_ video: Video) throws {
         guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        try insertVideoRow(video, db: db)
+    }
+
+    /// Inserts many videos in ONE transaction: either every row lands or
+    /// none does (a duplicate id or any other failing row rolls the batch
+    /// back). Used by the first sync of a large channel.
+    func insertVideos(_ videos: [Video]) throws {
+        guard !videos.isEmpty else { return }
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        try beginTransaction()
+        do {
+            for v in videos { try insertVideoRow(v, db: db) }
+            try commitTransaction()
+        } catch {
+            rollbackTransaction()
+            throw error
+        }
+    }
+
+    private func insertVideoRow(_ video: Video, db: OpaquePointer) throws {
         let sql = """
         INSERT INTO videos (id, channel_id, youtube_video_id, title, local_file_path,
             thumbnail_path, downloaded_at, duration_seconds, resume_position_seconds,
-            download_state, download_progress, download_error, sort_order, thumbnail_version)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+            download_state, download_progress, download_error, sort_order, thumbnail_version,
+            attempt_count, last_attempt_at, next_attempt_at, error_kind)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -373,6 +454,10 @@ actor DatabaseService {
         bindNullable(stmt: stmt!, index: 12, text: video.downloadError)
         sqlite3_bind_int64(stmt, 13, Int64(video.sortOrder))
         sqlite3_bind_int64(stmt, 14, Int64(video.thumbnailVersion))
+        sqlite3_bind_int64(stmt, 15, Int64(video.attemptCount))
+        bindNullable(stmt: stmt!, index: 16, date: video.lastAttemptAt)
+        bindNullable(stmt: stmt!, index: 17, date: video.nextAttemptAt)
+        bindNullable(stmt: stmt!, index: 18, text: video.downloadErrorKind)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
@@ -385,7 +470,8 @@ actor DatabaseService {
         UPDATE videos SET title=?, local_file_path=?, thumbnail_path=?,
             duration_seconds=?, resume_position_seconds=?,
             download_state=?, download_progress=?, download_error=?, sort_order=?,
-            thumbnail_version=?
+            thumbnail_version=?, attempt_count=?, last_attempt_at=?, next_attempt_at=?,
+            error_kind=?
         WHERE id=?;
         """
         var stmt: OpaquePointer?
@@ -404,11 +490,200 @@ actor DatabaseService {
         bindNullable(stmt: stmt!, index: 8, text: video.downloadError)
         sqlite3_bind_int64(stmt, 9, Int64(video.sortOrder))
         sqlite3_bind_int64(stmt, 10, Int64(video.thumbnailVersion))
-        bind(stmt: stmt!, index: 11, text: video.id.uuidString)
+        sqlite3_bind_int64(stmt, 11, Int64(video.attemptCount))
+        bindNullable(stmt: stmt!, index: 12, date: video.lastAttemptAt)
+        bindNullable(stmt: stmt!, index: 13, date: video.nextAttemptAt)
+        bindNullable(stmt: stmt!, index: 14, text: video.downloadErrorKind)
+        bind(stmt: stmt!, index: 15, text: video.id.uuidString)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
         }
+    }
+
+    // MARK: - Column-scoped download writes (PS-05/06/07/15)
+    //
+    // Each statement touches only the columns its transition owns, so a
+    // download finishing never reverts a concurrent edit (drag-reorder,
+    // resume position, thumbnail version) the way a full-row write from a
+    // stale snapshot does. Every one asserts exactly one row changed: 0 means
+    // the row is gone (deleted mid-download) or was never inserted, and the
+    // caller must know instead of believing the write landed.
+
+    /// Persists the reserved output path together with the `downloading`
+    /// state (D6/PS-07) so a relaunch reuses the same file. `title == nil`
+    /// keeps the stored title. Progress is kept: this also resumes a paused
+    /// download.
+    func markDownloadStarted(id: UUID, reservedPath: String, title: String? = nil) throws {
+        try runScopedUpdate(
+            operation: "markDownloadStarted", id: id,
+            sql: """
+            UPDATE videos SET download_state='downloading', local_file_path=?,
+                title=COALESCE(?, title), download_error=NULL, error_kind=NULL,
+                next_attempt_at=NULL
+            WHERE id=?;
+            """
+        ) { stmt in
+            self.bind(stmt: stmt, index: 1, text: reservedPath)
+            self.bindNullable(stmt: stmt, index: 2, text: title)
+            self.bind(stmt: stmt, index: 3, text: id.uuidString)
+        }
+    }
+
+    /// Back to `queued` (paused, interrupted, or eligible for retry). The
+    /// reserved path and `.part` stay; progress is kept unless told
+    /// otherwise. Clears the failure text/kind/schedule but not
+    /// `attempt_count`, which the backoff still needs.
+    func markQueued(id: UUID, keepProgress: Bool) throws {
+        try runScopedUpdate(
+            operation: "markQueued", id: id,
+            sql: """
+            UPDATE videos SET download_state='queued',
+                download_progress = CASE WHEN ? THEN download_progress ELSE 0 END,
+                download_error=NULL, error_kind=NULL, next_attempt_at=NULL
+            WHERE id=?;
+            """
+        ) { stmt in
+            sqlite3_bind_int64(stmt, 1, keepProgress ? 1 : 0)
+            self.bind(stmt: stmt, index: 2, text: id.uuidString)
+        }
+    }
+
+    /// Success: ready + final paths + duration, failure bookkeeping reset.
+    func finalizeDownload(
+        id: UUID, path: String, thumbnailPath: String,
+        duration: Double, thumbnailVersion: Int
+    ) throws {
+        try runScopedUpdate(
+            operation: "finalizeDownload", id: id,
+            sql: """
+            UPDATE videos SET download_state='ready', download_progress=1.0,
+                local_file_path=?, thumbnail_path=?, duration_seconds=?,
+                thumbnail_version=?, download_error=NULL, error_kind=NULL,
+                attempt_count=0, next_attempt_at=NULL
+            WHERE id=?;
+            """
+        ) { stmt in
+            self.bind(stmt: stmt, index: 1, text: path)
+            self.bind(stmt: stmt, index: 2, text: thumbnailPath)
+            sqlite3_bind_double(stmt, 3, duration)
+            sqlite3_bind_int64(stmt, 4, Int64(thumbnailVersion))
+            self.bind(stmt: stmt, index: 5, text: id.uuidString)
+        }
+    }
+
+    /// Failure: `error` state with the classified kind and retry schedule.
+    /// `kind` is a `DownloadFailureKind` raw value; `nextAttemptAt == nil`
+    /// means parked / never automatic. Progress and path are kept.
+    func markFailed(
+        id: UUID, kind: String?, message: String,
+        attemptCount: Int, lastAttemptAt: Date?, nextAttemptAt: Date?
+    ) throws {
+        try runScopedUpdate(
+            operation: "markFailed", id: id,
+            sql: """
+            UPDATE videos SET download_state='error', download_error=?, error_kind=?,
+                attempt_count=?, last_attempt_at=?, next_attempt_at=?
+            WHERE id=?;
+            """
+        ) { stmt in
+            self.bind(stmt: stmt, index: 1, text: message)
+            self.bindNullable(stmt: stmt, index: 2, text: kind)
+            sqlite3_bind_int64(stmt, 3, Int64(attemptCount))
+            self.bindNullable(stmt: stmt, index: 4, date: lastAttemptAt)
+            self.bindNullable(stmt: stmt, index: 5, date: nextAttemptAt)
+            self.bind(stmt: stmt, index: 6, text: id.uuidString)
+        }
+    }
+
+    private func runScopedUpdate(
+        operation: String, id: UUID, sql: String,
+        bindings: (OpaquePointer) -> Void
+    ) throws {
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(prepared) }
+        bindings(prepared)
+        guard sqlite3_step(prepared) == SQLITE_DONE else {
+            throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        let changed = Int(sqlite3_changes(db))
+        guard changed == 1 else {
+            throw DatabaseError.unexpectedRowCount(
+                operation: operation, id: id.uuidString, expected: 1, actual: changed
+            )
+        }
+    }
+
+    // MARK: - Channel exclusions (D10 tombstones)
+    //
+    // A video the parent deleted from a source channel is remembered by
+    // (channel, youtube id) so the next sync does not resurrect it. Rows
+    // cascade away with the channel.
+
+    func addExclusion(channelId: UUID, youtubeVideoId: String, deletedAt: Date = Date()) throws {
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        let sql = "INSERT OR REPLACE INTO channel_exclusions (channel_id, youtube_video_id, deleted_at) VALUES (?, ?, ?);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt: stmt!, index: 1, text: channelId.uuidString)
+        bind(stmt: stmt!, index: 2, text: youtubeVideoId)
+        sqlite3_bind_double(stmt, 3, deletedAt.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Idempotent: removing an exclusion that does not exist is not an error.
+    func removeExclusion(channelId: UUID, youtubeVideoId: String) throws {
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        let sql = "DELETE FROM channel_exclusions WHERE channel_id=? AND youtube_video_id=?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt: stmt!, index: 1, text: channelId.uuidString)
+        bind(stmt: stmt!, index: 2, text: youtubeVideoId)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    func exclusions(forChannel channelId: UUID) throws -> Set<String> {
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        let sql = "SELECT youtube_video_id FROM channel_exclusions WHERE channel_id=?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt: stmt!, index: 1, text: channelId.uuidString)
+        var result = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW { result.insert(columnText(stmt!, 0)) }
+        return result
+    }
+
+    func allExclusions() throws -> [UUID: Set<String>] {
+        guard let db = db else { throw DatabaseError.openFailed("Not opened") }
+        let sql = "SELECT channel_id, youtube_video_id FROM channel_exclusions;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        var result: [UUID: Set<String>] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let cid = UUID(uuidString: columnText(stmt!, 0)) else { continue }
+            result[cid, default: []].insert(columnText(stmt!, 1))
+        }
+        return result
     }
 
     func deleteVideo(id: UUID) throws {
@@ -789,6 +1064,12 @@ actor DatabaseService {
             : nil
     }
 
+    private func columnDateOptional(_ stmt: OpaquePointer, _ col: Int32) -> Date? {
+        sqlite3_column_type(stmt, col) != SQLITE_NULL
+            ? Date(timeIntervalSince1970: sqlite3_column_double(stmt, col))
+            : nil
+    }
+
     private func channelFromStatement(_ stmt: OpaquePointer) -> Channel {
         let id = UUID(uuidString: columnText(stmt, 0)) ?? UUID()
         let displayName = columnText(stmt, 1)
@@ -953,13 +1234,19 @@ actor DatabaseService {
         let error = columnTextOptional(stmt, 11)
         let sortOrder = Int(sqlite3_column_int64(stmt, 12))
         let thumbnailVersion = Int(sqlite3_column_int64(stmt, 13))
+        let attemptCount = Int(sqlite3_column_int64(stmt, 14))
+        let lastAttemptAt = columnDateOptional(stmt, 15)
+        let nextAttemptAt = columnDateOptional(stmt, 16)
+        let errorKind = columnTextOptional(stmt, 17)
         return Video(
             id: id, channelId: channelId, youtubeVideoId: youtubeVideoId, title: title,
             localFilePath: localFilePath, thumbnailPath: thumbnailPath,
             downloadedAt: downloadedAt, durationSeconds: durationSeconds,
             resumePositionSeconds: resumePosition, downloadState: state,
             downloadProgress: progress, downloadError: error, sortOrder: sortOrder,
-            thumbnailVersion: thumbnailVersion
+            thumbnailVersion: thumbnailVersion, attemptCount: attemptCount,
+            lastAttemptAt: lastAttemptAt, nextAttemptAt: nextAttemptAt,
+            downloadErrorKind: errorKind
         )
     }
 
@@ -971,6 +1258,14 @@ actor DatabaseService {
 
     private func bind(stmt: OpaquePointer, index: Int32, text: String) {
         sqlite3_bind_text(stmt, index, text, -1, DatabaseService.sqliteTransient)
+    }
+
+    private func bindNullable(stmt: OpaquePointer, index: Int32, date: Date?) {
+        if let date = date {
+            sqlite3_bind_double(stmt, index, date.timeIntervalSince1970)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
     }
 
     private func bindNullable(stmt: OpaquePointer, index: Int32, text: String?) {

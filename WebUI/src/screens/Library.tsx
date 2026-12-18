@@ -5,6 +5,7 @@ import ProfileAvatar from '../components/ProfileAvatar'
 import AmbientBackground from '../components/AmbientBackground'
 import LtSelect from '../components/LtSelect'
 import { Thumb } from '../components/VideoCard'
+import DownloadStatusChip from '../components/DownloadStatusChip'
 import type { Channel, Profile, Video } from '../types'
 
 type LibraryTab = 'channels' | 'playlists' | 'feed'
@@ -25,7 +26,7 @@ function readSort(): ChannelSort {
 export default function Library() {
   const { state, navigateTo, send } = useAppStore()
   const {
-    channels, videos, appMode, activeDownload, profiles, profileChannels,
+    channels, videos, appMode, profiles, profileChannels,
     activeProfileId, isEditing, profileHiddenChannels,
   } = state
 
@@ -83,6 +84,9 @@ export default function Library() {
 
   const activeProfile = profiles.find(p => p.id === activeProfileId) ?? null
   const showEditAffordances = isEditing && !!activeProfileId
+  // Download status is parent information: Admin and the profile edit layer
+  // only. The child viewer sees no progress, no failures and no counts.
+  const showDownloadInfo = showEditAffordances || appMode === 'editor'
 
   // Drag-reorder state. Live during a drag only; reorder is committed
   // on drop via setProfileChannels (full canonical order replacement).
@@ -195,7 +199,9 @@ export default function Library() {
       {/* Top bar */}
       <div style={{
         position: 'relative',
-        zIndex: 1,
+        // Above the tab bar (5) and content so the downloads popover
+        // that hangs from this bar is never covered.
+        zIndex: 6,
         display: 'flex',
         alignItems: 'center',
         padding: '0 40px',
@@ -238,26 +244,10 @@ export default function Library() {
           </span>
         </div>
 
-        {/* Active download indicator */}
-        {activeDownload && (
-          <div style={{
-            flex: 1,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            justifyContent: 'center',
-          }}>
-            <svg className="spinner" width="16" height="16" viewBox="0 0 12 12" fill="none">
-              <circle cx="6" cy="6" r="4.5" stroke="rgba(255,255,255,0.2)" strokeWidth="1.5" />
-              <path d="M6 1.5A4.5 4.5 0 0 1 10.5 6" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span style={{ fontSize: 16, color: 'var(--text-secondary)' }}>
-              {activeDownload.title || 'Downloading...'} — {Math.round(activeDownload.progress * 100)}%
-            </span>
-          </div>
-        )}
-
-        <div style={{ flex: activeDownload ? 0 : 1 }} />
+        {/* Download status chip — parents only (edit layer / Admin). */}
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          {showDownloadInfo && <DownloadStatusChip />}
+        </div>
 
         {/* Right actions.
             - Plain viewer + active profile: profile chip + Edit
@@ -398,12 +388,10 @@ export default function Library() {
               }}>
                 {visibleChannels.map(channel => {
                   const channelVideos = videos[channel.id] ?? []
-                  const isDownloading = channelVideos.some(
-                    v => v.downloadState === 'downloading' || v.downloadState === 'queued'
-                  )
-                  const downloadingVideo = channelVideos.find(
-                    v => v.downloadState === 'downloading'
-                  )
+                  const downloadingVideo = showDownloadInfo
+                    ? channelVideos.find(v => v.downloadState === 'downloading')
+                    : undefined
+                  const isDownloading = downloadingVideo !== undefined
                   const isDragOver = showEditAffordances && overId === channel.id && draggingId !== channel.id
                   const isBeingDragged = showEditAffordances && draggingId === channel.id
                   const isHidden = hiddenIds.has(channel.id)
@@ -429,6 +417,7 @@ export default function Library() {
                         videos={channelVideos}
                         isDownloading={isDownloading}
                         downloadProgress={downloadingVideo?.downloadProgress}
+                        showDownloadStatus={showDownloadInfo}
                         onClick={() => handleChannelClick(channel.id)}
                         isEditing={showEditAffordances}
                         isHidden={isHidden}
@@ -677,7 +666,7 @@ function FeedTab({
         <span style={{ fontSize: 48 }}>📭</span>
         <h2 style={{ fontSize: 24 }}>No videos yet</h2>
         <p style={{ fontSize: 16, color: 'var(--text-secondary)' }}>
-          Downloads will appear here as they finish.
+          New videos will show up here.
         </p>
       </div>
     )

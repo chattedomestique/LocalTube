@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import { useAppStore } from '../store'
 import { Thumb } from './VideoCard'
 import type { Video } from '../types'
+import { activateOnKey } from '../lib/a11y'
+import { useEscapeKey } from '../lib/useEscapeKey'
 
 /**
  * Slide-out queue tray (right edge). Shows the active profile's active
@@ -34,6 +36,10 @@ export default function QueueTray() {
   const [showClearConfirm, setShowClearConfirm] = useState(false)
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [overId, setOverId] = useState<string | null>(null)
+
+  // Escape closes the clear confirm first, then the tray itself.
+  useEscapeKey(() => setShowClearConfirm(false), showClearConfirm)
+  useEscapeKey(() => setOpen(false), open && !showClearConfirm)
 
   const profile = profiles.find(p => p.id === activeProfileId) ?? null
   const activePlaylist = playlists.find(p => p.id === profile?.activePlaylistId) ?? null
@@ -97,6 +103,7 @@ export default function QueueTray() {
           type="button"
           onClick={() => setOpen(true)}
           aria-label={`Open queue (${count} videos)`}
+          aria-expanded={false}
           title="Up Next"
           style={{
             position: 'fixed',
@@ -131,7 +138,7 @@ export default function QueueTray() {
               minWidth: 20,
               height: 20,
               borderRadius: 10,
-              background: 'var(--accent)',
+              background: 'var(--accent-strong)',
               color: 'white',
               display: 'flex',
               alignItems: 'center',
@@ -177,7 +184,10 @@ export default function QueueTray() {
           borderLeft: '1px solid rgba(255,255,255,0.12)',
           boxShadow: '-12px 0 40px rgba(0,0,0,0.5)',
           transform: open ? 'translateX(0)' : `translateX(${TRAY_WIDTH}px)`,
-          transition: 'transform 280ms cubic-bezier(0.25, 1, 0.5, 1)',
+          // Hidden once slid off-screen so Tab never lands on invisible
+          // controls; shown at once when opening.
+          visibility: open ? 'visible' : 'hidden',
+          transition: `transform 280ms cubic-bezier(0.25, 1, 0.5, 1), visibility 0s linear ${open ? '0s' : '280ms'}`,
         }}
       >
         {/* Header */}
@@ -298,7 +308,7 @@ export default function QueueTray() {
               aren't deleted.
             </p>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button className="lt-btn-secondary" onClick={() => setShowClearConfirm(false)} style={{ flex: 1, justifyContent: 'center' }}>
+              <button autoFocus className="lt-btn-secondary" onClick={() => setShowClearConfirm(false)} style={{ flex: 1, justifyContent: 'center' }}>
                 Cancel
               </button>
               <button className="lt-btn-destructive" onClick={clearQueue} style={{ flex: 1, justifyContent: 'center' }}>
@@ -325,6 +335,13 @@ function QueueRow({
   const [hover, setHover] = useState(false)
   return (
     <div
+      // The kid's tray plays on click, so make it a keyboard / remote target;
+      // in the edit layer rows are drag handles with their own remove button.
+      role={canEdit ? undefined : 'button'}
+      tabIndex={canEdit ? undefined : 0}
+      aria-label={canEdit ? undefined : video.title}
+      aria-current={isNowPlaying ? 'true' : undefined}
+      onKeyDown={canEdit ? undefined : activateOnKey(onPlay)}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
       onClick={onPlay}

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import type { Channel, Video } from '../types'
 import { Thumb } from './VideoCard'
 import { useNow } from '../lib/useNow'
+import { activateOnKey } from '../lib/a11y'
 
 // Shared circular corner button used by the edit-layer affordances on
 // the channel card. Three tones — destructive (×), neutral (hide), and
@@ -122,6 +123,12 @@ export default function ChannelCard({
     <div
       className="lt-card"
       onClick={isEditing ? undefined : onClick}
+      // Keyboard / remote: focusable and announced as a button unless the
+      // edit layer is on (then the card only carries drag + its own buttons).
+      role={isEditing ? undefined : 'button'}
+      tabIndex={isEditing ? undefined : 0}
+      aria-label={isEditing ? undefined : channel.displayName}
+      onKeyDown={isEditing ? undefined : activateOnKey(onClick)}
       style={{
         aspectRatio: '16/9',
         position: 'relative',

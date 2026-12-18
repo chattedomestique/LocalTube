@@ -3,6 +3,7 @@ import type { Video } from '../types'
 import { thumbUrl } from '../utils'
 import { useAppStore } from '../store'
 import DownloadBadge from './DownloadBadge'
+import { activateOnKey } from '../lib/a11y'
 
 /**
  * Thumbnail with an eager off-thread decode on mount.
@@ -114,6 +115,11 @@ function VideoCardBody({
     <div
       className={isReady ? 'lt-video-card' : undefined}
       onClick={isReady ? onPlay : undefined}
+      // Keyboard / remote: focusable, announced as a button, Enter or Space plays.
+      role={isReady ? 'button' : undefined}
+      tabIndex={isReady ? 0 : undefined}
+      aria-label={isReady ? video.title : undefined}
+      onKeyDown={isReady ? activateOnKey(onPlay) : undefined}
       style={{
         display: 'flex',
         flexDirection: 'column',

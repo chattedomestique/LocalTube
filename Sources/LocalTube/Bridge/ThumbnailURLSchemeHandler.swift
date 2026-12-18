@@ -12,7 +12,10 @@ import Foundation
 //
 // Hardening: only image files that live inside one of the library roots
 // (current download folder + any previous folder the library lived in)
-// are served. The old handler would return any image on the disk.
+// are served. Symlinks are resolved FIRST and the real file must still be an
+// image inside a (resolved) root, so a link planted in the library cannot
+// expose files elsewhere (security SEC-14). The rules live in the pure
+// `ThumbnailPathResolver`, which is unit-tested on Linux.
 
 final class ThumbnailURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
@@ -32,8 +35,7 @@ final class ThumbnailURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let filePath = resolveFilePath(from: url)
 
-        guard !filePath.isEmpty,
-              FileManager.default.fileExists(atPath: filePath) else {
+        guard !filePath.isEmpty else {
             urlSchemeTask.didFailWithError(
                 NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist)
             )
@@ -67,6 +69,8 @@ final class ThumbnailURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     // MARK: - Helpers
 
+    /// The real file to serve for `url`, or "" when the request is refused or
+    /// there is nothing there.
     private func resolveFilePath(from url: URL) -> String {
         // localtube-thumb:///path/to/file.jpg  → path = /path/to/file.jpg
         // `URL.path` already percent-decodes; decoding a second time would
@@ -74,23 +78,17 @@ final class ThumbnailURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let path = url.path
         guard !path.isEmpty else { return "" }
 
-        // C1 fix: normalize and reject anything that tries to climb.
-        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        guard !standardized.contains("..") else { return "" }
-
-        // Only allow image files (no arbitrary file reads)
-        let ext = (standardized as NSString).pathExtension.lowercased()
-        let allowedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "gif"]
-        guard allowedExtensions.contains(ext) else { return "" }
-
-        // Only serve from inside the library.
         let roots = allowedRoots().filter { !$0.isEmpty }
-        guard roots.contains(where: { LibraryPaths.isPath(standardized, under: $0) }) else {
-            AppLogger.error("ThumbnailURLSchemeHandler: refused path outside library roots: \(standardized)")
+        switch ThumbnailPathResolver.resolve(requestPath: path, roots: roots) {
+        case .serve(let resolved):
+            return resolved
+        case .missing:
+            // A thumbnail that has not been generated yet: not worth a log line.
+            return ""
+        case .refuse(let reason):
+            AppLogger.error("ThumbnailURLSchemeHandler: refused \(path) (\(reason))")
             return ""
         }
-
-        return standardized
     }
 
     private func mimeType(for path: String) -> String {

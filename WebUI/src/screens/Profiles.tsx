@@ -5,6 +5,8 @@ import ProfileAvatar from '../components/ProfileAvatar'
 import IconPicker from '../components/IconPicker'
 import ColorPicker from '../components/ColorPicker'
 import { colorHex, DEFAULT_PROFILE_COLOR } from '../lib/profileColors'
+import { activateOnKey } from '../lib/a11y'
+import { useEscapeKey } from '../lib/useEscapeKey'
 
 // Profiles tab content. The top bar (tabs + Exit) is provided by
 // EditorShell — this component renders only the sidebar + detail body.
@@ -41,6 +43,10 @@ export default function Profiles() {
 
   const selected = sortedProfiles.find(p => p.id === selectedId) ?? sortedProfiles[0] ?? null
   const assigned = new Set(selected ? (profileChannels[selected.id] ?? []) : [])
+
+  // Escape closes whichever sheet is open.
+  useEscapeKey(() => { setShowAdd(false); setNewName('') }, showAdd)
+  useEscapeKey(() => setDeleteConfirmId(null), deleteConfirmId !== null)
 
   const handleAdd = () => {
     const trimmed = newName.trim()
@@ -151,6 +157,12 @@ export default function Profiles() {
                   <div
                     key={p.id}
                     onClick={() => { setSelectedId(p.id); setEditingId(null) }}
+                    // Focusable row (Enter / Space selects). While renaming it
+                    // holds inputs, so it is a plain container then.
+                    role={isEditing ? undefined : 'button'}
+                    tabIndex={isEditing ? undefined : 0}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onKeyDown={isEditing ? undefined : activateOnKey(() => { setSelectedId(p.id); setEditingId(null) })}
                     style={{
                       padding: '10px',
                       borderRadius: 10,
@@ -226,6 +238,7 @@ export default function Profiles() {
                             className="lt-row-btn"
                             onClick={e => { e.stopPropagation(); startEdit(p) }}
                             title="Edit"
+                            aria-label={`Edit ${p.name}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M7.5 1.5L9 3L3.5 8.5H2V7L7.5 1.5Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" fill="none" />
@@ -235,6 +248,7 @@ export default function Profiles() {
                             className="lt-row-btn destructive"
                             onClick={e => { e.stopPropagation(); setDeleteConfirmId(p.id) }}
                             title="Delete"
+                            aria-label={`Delete ${p.name}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M2 3H9M3.5 3V2.5A.5.5 0 0 1 4 2H7A.5.5 0 0 1 7.5 2.5V3M4 5.5V8.5M7 5.5V8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -437,6 +451,7 @@ export default function Profiles() {
               </p>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
+                  autoFocus
                   className="lt-btn-secondary"
                   onClick={() => setDeleteConfirmId(null)}
                   style={{ flex: 1, justifyContent: 'center' }}

@@ -1,6 +1,7 @@
 import type { FormEvent } from 'react'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { ChannelType } from '../types'
+import { useEscapeKey } from '../lib/useEscapeKey'
 
 interface Props {
   onAdd: (data: {
@@ -23,6 +24,13 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
   const [emojiTriggerHovered, setEmojiTriggerHovered] = useState(false)
   const [hoveredTypeOpt, setHoveredTypeOpt] = useState<string | null>(null)
   const [clearHovered, setClearHovered] = useState(false)
+  const titleId = useId()
+
+  // Escape closes the emoji menu first (if it is open), then the sheet.
+  useEscapeKey(() => {
+    if (showEmojiPicker) setShowEmojiPicker(false)
+    else onClose()
+  })
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
@@ -40,12 +48,14 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
   const canSubmit = displayName.trim().length > 0
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="presentation">
+    // A click outside closes the sheet only while nothing has been typed, so a
+    // stray click never throws away a half-filled form.
+    <div className="modal-backdrop" onClick={displayName.trim() ? undefined : onClose} role="presentation">
       <div
         className="modal-panel"
         role="dialog"
         aria-modal="true"
-        aria-label="Add Channel"
+        aria-labelledby={titleId}
         style={{ width: 460, padding: '28px' }}
         onClick={e => e.stopPropagation()}
       >
@@ -57,17 +67,19 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
           marginBottom: 24,
         }}>
           <div>
-            <h2 style={{ fontSize: 18, marginBottom: 4 }}>New Channel</h2>
+            <h2 id={titleId} style={{ fontSize: 18, marginBottom: 4 }}>New Channel</h2>
             <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
               Create a channel to organize your videos.
             </p>
           </div>
           <button
+            type="button"
             className="lt-btn-ghost"
+            aria-label="Close"
             onClick={onClose}
             style={{ padding: '6px 8px', color: 'var(--text-tertiary)' }}
           >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
               <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
             </svg>
           </button>
@@ -76,12 +88,14 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           {/* Name + Emoji row */}
           <div>
-            <label className="lt-label">Channel Name</label>
+            <label className="lt-label" htmlFor="add-channel-name">Channel Name</label>
             <div style={{ display: 'flex', gap: 10 }}>
               {/* Emoji picker */}
               <div style={{ position: 'relative' }}>
                 <button
                   type="button"
+                  aria-label="Choose an emoji"
+                  aria-expanded={showEmojiPicker}
                   onClick={() => setShowEmojiPicker(!showEmojiPicker)}
                   onMouseEnter={() => setEmojiTriggerHovered(true)}
                   onMouseLeave={() => setEmojiTriggerHovered(false)}
@@ -167,6 +181,7 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
               </div>
 
               <input
+                id="add-channel-name"
                 className="lt-input"
                 type="text"
                 placeholder="e.g. Tech Talks, Cooking, etc."
@@ -233,8 +248,9 @@ export default function AddChannelModal({ onAdd, onClose }: Props) {
           {/* YouTube channel ID (source only) */}
           {type === 'source' && (
             <div>
-              <label className="lt-label">YouTube Channel ID</label>
+              <label className="lt-label" htmlFor="add-channel-youtube-id">YouTube Channel ID</label>
               <input
+                id="add-channel-youtube-id"
                 className="lt-input"
                 type="text"
                 placeholder="@ChannelHandle or UCxxxxxxxxxxxxxxxxxx"

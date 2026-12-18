@@ -13,7 +13,7 @@ struct DownloadQueuePanel: View {
                     .foregroundStyle(Color.ltText)
                 Spacer()
                 Button("Cancel All") {
-                    appState.downloadService.cancelAll()
+                    appState.downloadService.suspendAll(reason: "queue panel")
                 }
                 .font(.system(size: 14, design: .rounded))
                 .foregroundStyle(Color.ltDestructive)

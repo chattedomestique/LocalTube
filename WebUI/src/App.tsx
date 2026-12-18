@@ -1,6 +1,7 @@
 import { Component, useEffect, type ReactNode, type ErrorInfo } from 'react'
 import { AppStoreProvider, useAppStore } from './store'
 import { useThumbnailPreloader } from './lib/useThumbnailPreloader'
+import { usePlaybackMode } from './lib/usePlaybackMode'
 import Onboarding from './screens/Onboarding'
 import PINSetup from './screens/PINSetup'
 import PINEntry from './screens/PINEntry'
@@ -70,7 +71,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
             </svg>
           </div>
           <h2 style={{ fontSize: 20, fontWeight: 700, margin: 0 }}>Something went wrong</h2>
-          <p style={{ fontSize: 13, color: '#8e8e99', textAlign: 'center', maxWidth: 320, margin: 0 }}>
+          <p style={{ fontSize: 13, color: 'var(--text-secondary, #a9a9b4)', textAlign: 'center', maxWidth: 320, margin: 0 }}>
             {this.state.error?.message ?? 'An unexpected error occurred.'}
           </p>
           <button
@@ -138,6 +139,17 @@ function AppContent() {
   // per video. By the time any card mounts its image is already cached +
   // decoded — kills the scroll-time pop-in.
   useThumbnailPreloader(state.videos)
+
+  // Playback Mode (PLAN D13): while a video plays in the native panel, mirror
+  // that to <html data-playback="on"> so index.css pauses animations, drops
+  // blurs and hides the page, and AmbientBackground stops its timer. Must run
+  // before any early return below.
+  usePlaybackMode(state.nowPlayingVideoId, {
+    videos: state.videos,
+    channels: state.channels,
+    downloadGate: state.downloadGate,
+    settings: state.settings,
+  })
 
   // ── Mode-driven auto-navigation ────────────────────────────────────────
   // Entering editor mode always lands you on the Editor shell (Channels

@@ -104,22 +104,30 @@ export default function ProfilePicker() {
         gap: 36,
         maxWidth: 1000,
       }}>
-        {sortedProfiles.map(p => (
-          <ProfileTile key={p.id} profile={p} onPick={() => pick(p.id)} />
+        {sortedProfiles.map((p, i) => (
+          <ProfileTile key={p.id} profile={p} autoFocus={i === 0} onPick={() => pick(p.id)} />
         ))}
       </div>
     </div>
   )
 }
 
-function ProfileTile({ profile, onPick }: { profile: Profile; onPick: () => void }) {
+function ProfileTile({ profile, autoFocus, onPick }: { profile: Profile; autoFocus?: boolean; onPick: () => void }) {
   const [hovered, setHovered] = useState(false)
+  // Keyboard / remote focus gets the same lift as hover (the focus ring itself
+  // comes from the global :focus-visible rule). A mouse click does not count.
+  const [focused, setFocused] = useState(false)
+  const lifted = hovered || focused
   return (
     <button
       type="button"
+      // First profile has focus on arrival so Tab / arrows work immediately.
+      autoFocus={autoFocus}
       onClick={onPick}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onFocus={e => setFocused(e.currentTarget.matches(':focus-visible'))}
+      onBlur={() => setFocused(false)}
       style={{
         display: 'flex',
         flexDirection: 'column',
@@ -130,21 +138,21 @@ function ProfileTile({ profile, onPick }: { profile: Profile; onPick: () => void
         border: 'none',
         cursor: 'pointer',
         outline: 'none',
-        transform: hovered ? 'translateY(-4px)' : 'translateY(0)',
+        transform: lifted ? 'translateY(-4px)' : 'translateY(0)',
         transition: 'transform 220ms cubic-bezier(0.25, 1, 0.5, 1)',
       }}
     >
       <div style={{
-        transform: hovered ? 'scale(1.06)' : 'scale(1)',
+        transform: lifted ? 'scale(1.06)' : 'scale(1)',
         transition: 'transform 240ms cubic-bezier(0.25, 1, 0.5, 1), filter 240ms ease',
-        filter: hovered ? 'brightness(1.08)' : 'brightness(1)',
+        filter: lifted ? 'brightness(1.08)' : 'brightness(1)',
       }}>
         <ProfileAvatar profile={profile} size={172} />
       </div>
       <div style={{
         fontSize: 22,
         fontWeight: 700,
-        color: hovered ? 'var(--text-primary)' : 'rgba(240,240,244,0.78)',
+        color: lifted ? 'var(--text-primary)' : 'rgba(240,240,244,0.78)',
         letterSpacing: '-0.01em',
         transition: 'color 240ms ease',
       }}>

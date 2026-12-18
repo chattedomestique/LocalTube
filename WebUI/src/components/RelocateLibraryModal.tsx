@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useAppStore } from '../store'
 import type { LibraryRelocationMode } from '../types'
 import { formatBytes } from '../utils'
+import { useEscapeKey } from '../lib/useEscapeKey'
 
 /**
  * Shown after Swift answers `chooseLibraryFolder` with an analysis of the
@@ -37,6 +38,13 @@ export default function RelocateLibraryModal() {
     }
   }, [autoSwitchPath, send])
 
+  // Escape dismisses the sheet (same as Cancel / Close) but never while a
+  // move is under way: the progress view is the only thing telling the parent
+  // to keep the app open.
+  const busyMode: LibraryRelocationMode | null = chosenMode ?? (autoSwitch ? 'switch' : null)
+  const busy = busyMode !== null || !!state.isRelocating
+  useEscapeKey(clearPendingFolderAnalysis, !!analysis && !busy)
+
   if (!analysis) return null
 
   const run = (mode: LibraryRelocationMode) => {
@@ -44,8 +52,6 @@ export default function RelocateLibraryModal() {
     send({ type: 'relocateLibrary', payload: { path: analysis.path, mode } })
   }
 
-  const busyMode: LibraryRelocationMode | null = chosenMode ?? (autoSwitch ? 'switch' : null)
-  const busy = busyMode !== null || !!state.isRelocating
   const folderName = analysis.path.split('/').filter(Boolean).pop() ?? analysis.path
   const spaceOk = analysis.freeBytes === 0 || analysis.libraryBytes === 0 || analysis.freeBytes >= analysis.libraryBytes
 

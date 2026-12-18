@@ -1,12 +1,19 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useAppStore } from '../store'
 import AddChannelModal from '../components/AddChannelModal'
 import AddVideosModal from '../components/AddVideosModal'
+import ConfirmDialog from '../components/ConfirmDialog'
 import VideoCard from '../components/VideoCard'
-import type { Channel, ChannelType } from '../types'
+import { activateOnKey } from '../lib/a11y'
+import { useAddVideos } from '../lib/useAddVideos'
+import { useEscapeKey } from '../lib/useEscapeKey'
+import type { Channel, ChannelType, Video } from '../types'
+
+// Stable identity for "no videos" so memo deps don't change every render.
+const NO_VIDEOS: Video[] = []
 
 export default function Editor() {
-  const { state, send } = useAppStore()
+  const { state, send, showToast } = useAppStore()
   const { channels, videos, activeDownload } = state
 
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(
@@ -19,11 +26,22 @@ export default function Editor() {
   const [editName, setEditName] = useState('')
   const [editEmoji, setEditEmoji] = useState('')
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null)
+  // The video the parent asked to remove; set → confirm dialog is up.
+  const [pendingDeleteVideo, setPendingDeleteVideo] = useState<Video | null>(null)
 
   const sortedChannels = [...channels].sort((a, b) => a.sortOrder - b.sortOrder)
   const selectedChannel = channels.find(c => c.id === selectedChannelId) ?? sortedChannels[0] ?? null
-  const selectedVideos = selectedChannel ? (videos[selectedChannel.id] ?? []) : []
+  const selectedVideos = selectedChannel ? (videos[selectedChannel.id] ?? NO_VIDEOS) : NO_VIDEOS
   const sortedVideos = [...selectedVideos].sort((a, b) => a.sortOrder - b.sortOrder)
+  const existingYoutubeIds = useMemo(
+    () => selectedVideos.map(v => v.youtubeVideoId),
+    [selectedVideos]
+  )
+  const addVideos = useAddVideos(selectedChannel?.id)
+
+  // Escape closes the delete-channel confirm (the video confirm and the Add
+  // modals handle their own).
+  useEscapeKey(() => setDeleteConfirmId(null), deleteConfirmId !== null)
 
   const handleAddChannel = (data: {
     displayName: string
@@ -35,11 +53,8 @@ export default function Editor() {
     setShowAddChannel(false)
   }
 
-  const handleAddVideos = (urls: string[]) => {
-    if (!selectedChannel) return
-    send({ type: 'addVideoURLs', payload: { channelId: selectedChannel.id, urls } })
-    setShowAddVideos(false)
-  }
+  // (The modal closes itself after calling this.)
+  const handleAddVideos = addVideos
 
   const handleDeleteChannel = (channelId: string) => {
     send({ type: 'deleteChannel', payload: { channelId } })
@@ -50,8 +65,18 @@ export default function Editor() {
     setDeleteConfirmId(null)
   }
 
+  // Removing deletes the file, so it always goes through the confirm dialog.
   const handleDeleteVideo = (videoId: string) => {
-    send({ type: 'deleteVideo', payload: { videoId } })
+    const video = selectedVideos.find(v => v.id === videoId)
+    if (video) setPendingDeleteVideo(video)
+  }
+
+  const confirmDeleteVideo = () => {
+    const video = pendingDeleteVideo
+    if (!video) return
+    send({ type: 'deleteVideo', payload: { videoId: video.id } })
+    showToast(`Removed "${video.title}" from LocalTube.`, 'success')
+    setPendingDeleteVideo(null)
   }
 
   const handleRetry = (videoId: string) => {
@@ -124,6 +149,12 @@ export default function Editor() {
                   <div
                     key={channel.id}
                     onClick={() => { setSelectedChannelId(channel.id); setEditingChannelId(null) }}
+                    // Focusable row (Enter / Space selects). While renaming it
+                    // holds text inputs, so it is a plain container then.
+                    role={isEditing ? undefined : 'button'}
+                    tabIndex={isEditing ? undefined : 0}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onKeyDown={isEditing ? undefined : activateOnKey(() => { setSelectedChannelId(channel.id); setEditingChannelId(null) })}
                     onMouseEnter={() => setHoveredChannelId(channel.id)}
                     onMouseLeave={() => setHoveredChannelId(null)}
                     style={{
@@ -237,6 +268,7 @@ export default function Editor() {
                             className="lt-row-btn"
                             onClick={(e) => { e.stopPropagation(); handleEditStart(channel) }}
                             title="Rename"
+                            aria-label={`Rename ${channel.displayName}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M7.5 1.5L9 3L3.5 8.5H2V7L7.5 1.5Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" fill="none" />
@@ -246,6 +278,7 @@ export default function Editor() {
                             className="lt-row-btn destructive"
                             onClick={(e) => { e.stopPropagation(); setDeleteConfirmId(channel.id) }}
                             title="Delete"
+                            aria-label={`Delete ${channel.displayName}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M2 3H9M3.5 3V2.5A.5.5 0 0 1 4 2H7A.5.5 0 0 1 7.5 2.5V3M4 5.5V8.5M7 5.5V8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -441,6 +474,7 @@ export default function Editor() {
       {showAddVideos && selectedChannel && (
         <AddVideosModal
           channelName={selectedChannel.displayName}
+          existingYoutubeIds={existingYoutubeIds}
           onAdd={handleAddVideos}
           onClose={() => setShowAddVideos(false)}
         />
@@ -474,6 +508,7 @@ export default function Editor() {
               </p>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
+                  autoFocus
                   className="lt-btn-secondary"
                   onClick={() => setDeleteConfirmId(null)}
                   style={{ flex: 1, justifyContent: 'center' }}
@@ -493,6 +528,22 @@ export default function Editor() {
         ) : null
       })()}
 
+      {/* Remove video confirm — deleting removes the file, so ask first.
+          Cancel has focus; Escape / clicking outside cancel. */}
+      {pendingDeleteVideo && (
+        <ConfirmDialog
+          title="Remove this video from LocalTube?"
+          confirmLabel="Remove Video"
+          onConfirm={confirmDeleteVideo}
+          onCancel={() => setPendingDeleteVideo(null)}
+        >
+          <strong style={{ color: 'var(--text-primary)', fontWeight: 600, wordBreak: 'break-word' }}>
+            {pendingDeleteVideo.title}
+          </strong>
+          <br />
+          Its file will be deleted.
+        </ConfirmDialog>
+      )}
     </div>
   )
 }

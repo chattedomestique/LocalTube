@@ -1,5 +1,6 @@
-import { useState, useRef, useCallback, useEffect } from 'react'
+import { useState, useRef, useCallback, useEffect, useId } from 'react'
 import { useAppStore } from '../store'
+import { useEscapeKey } from '../lib/useEscapeKey'
 
 export default function PINEntry() {
   const { send, setOnPINValidated } = useAppStore()
@@ -9,6 +10,7 @@ export default function PINEntry() {
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const [focusedIdx, setFocusedIdx] = useState(-1)
   const inputRef = useRef<HTMLInputElement>(null)
+  const titleId = useId()
 
   // Count the lockout down locally so the message stays accurate without
   // another round-trip to Swift.
@@ -83,13 +85,16 @@ export default function PINEntry() {
     send({ type: 'dismissPINEntry' })
   }
 
+  // Escape is the same as Cancel.
+  useEscapeKey(handleCancel)
+
   return (
     <div className="modal-backdrop" role="presentation" style={{ zIndex: 200 }}>
       <div
         className={`modal-panel ${shaking ? 'shake' : ''}`}
         role="dialog"
         aria-modal="true"
-        aria-label="Enter PIN"
+        aria-labelledby={titleId}
         style={{
           width: 360,
           padding: '40px 36px',
@@ -119,7 +124,7 @@ export default function PINEntry() {
 
         {/* Title */}
         <div style={{ textAlign: 'center', marginTop: -8 }}>
-          <h2 style={{ fontSize: 20, marginBottom: 6 }}>Enter Admin PIN</h2>
+          <h2 id={titleId} style={{ fontSize: 20, marginBottom: 6 }}>Enter Admin PIN</h2>
           <p style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
             Enter your 4-digit PIN to unlock admin mode.
           </p>
@@ -180,6 +185,8 @@ export default function PINEntry() {
           {/* Hidden input */}
           <input
             ref={inputRef}
+            aria-label="PIN digits"
+            autoComplete="off"
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"

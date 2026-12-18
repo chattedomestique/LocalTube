@@ -165,6 +165,12 @@ final class AppState {
     /// The single authority for "may we download right now?" (PLAN §3.1).
     /// `setup()` wires its verdict changes to the download service.
     let downloadGate: DownloadGate
+
+    /// The shell's hook into gate verdict changes (bridge event, UI refresh).
+    /// `setup()` owns `downloadGate.onStateChange` and calls this AFTER the
+    /// download service has reacted, so the UI never shows a verdict the
+    /// engine has not yet acted on. Set it; never replace the gate's closure.
+    @ObservationIgnored var onGateVerdictChanged: (@MainActor (_ old: DownloadGateState, _ new: DownloadGateState) -> Void)?
     var downloadService = DownloadService()
     let maintenance = LibraryMaintenanceService()
 
@@ -211,6 +217,7 @@ final class AppState {
             if case .pausedWatching = old, !self.downloadGate.isWatching {
                 self.resumeDeferredWork()
             }
+            self.onGateVerdictChanged?(old, new)
         }
         library.undoManager = undoManager
     }

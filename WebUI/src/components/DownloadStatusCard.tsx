@@ -1,13 +1,10 @@
-import { useMemo } from 'react'
 import { useAppStore } from '../store'
 import {
-  countDownloads,
-  describeGate,
-  describeUnknownGate,
   formatDayTime,
+  latestFinishedAt,
   toneColor,
 } from '../lib/downloadStatus'
-import { useNow } from '../lib/useNow'
+import { useDownloadDescription } from '../lib/useDownloadDescription'
 
 /**
  * Live "what are downloads doing and why" card at the top of Settings →
@@ -17,14 +14,12 @@ import { useNow } from '../lib/useNow'
  */
 export default function DownloadStatusCard() {
   const { state, send } = useAppStore()
-  const { downloadGate: gate, videos } = state
-  const now = useNow()
+  const { gate, counts, now, desc } = useDownloadDescription()
 
-  const counts = useMemo(() => countDownloads(videos), [videos])
-  const desc = gate ? describeGate(gate, counts, now) : describeUnknownGate(counts)
-
-  const finished = gate?.lastFinishedAt ? new Date(gate.lastFinishedAt) : null
-  const lastLine = finished && Number.isFinite(finished.getTime())
+  // Swift only remembers the last finish until it quits; fall back to the
+  // newest finished video so a relaunch never claims nothing ever finished.
+  const finished = latestFinishedAt(gate, state.videos)
+  const lastLine = finished
     ? `Last download finished: ${formatDayTime(finished, now)}`
     : 'No downloads have finished yet.'
 

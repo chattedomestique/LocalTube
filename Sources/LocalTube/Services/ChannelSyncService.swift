@@ -9,7 +9,10 @@ import Foundation
 //
 // Class B work (PLAN §4 / scheduler-design §5): may run at any hour so a
 // manual "check for new videos" works, but never STARTS while a video is
-// being watched (the caller checks) and always runs at background priority.
+// being watched (the caller checks, and may pass `shouldLaunch` for the last
+// check) and always runs at background priority. The listing lives in
+// `ProcessRegistry.maintenance`, so the download gate can stop it when the
+// player opens; that surfaces as `ShellError.cancelled`.
 
 struct ChannelSyncEntry: Sendable, Equatable {
     let videoId: String
@@ -41,14 +44,23 @@ enum ChannelSyncService {
     /// callers capture the error message into Channel.lastSyncError so the UI
     /// can show it.
     ///
+    /// The listing runs in `ProcessRegistry.maintenance`, so the download gate
+    /// can stop it when the player opens. A listing stopped that way throws
+    /// `ShellError.cancelled` — never a generic failure, never an empty
+    /// result — so the caller can defer the sweep instead of recording a sync
+    /// error against the channel.
+    ///
     /// - Parameters:
     ///   - limit: cap on entries (`--playlist-end`); nil = the whole channel
     ///     (the previous behaviour).
     ///   - timeout: seconds before the yt-dlp process tree is killed.
+    ///   - shouldLaunch: last check before yt-dlp is started (after the binary
+    ///     lookup); false throws `ShellError.cancelled` without spawning.
     static func fetchVideoList(
         youtubeChannelId: String,
         limit: Int? = nil,
-        timeout: TimeInterval = ChannelSyncService.defaultTimeout
+        timeout: TimeInterval = ChannelSyncService.defaultTimeout,
+        shouldLaunch: (@Sendable () -> Bool)? = nil
     ) async throws -> [ChannelSyncEntry] {
         let arguments: [String]
         do {
@@ -60,9 +72,11 @@ enum ChannelSyncService {
         AppLogger.info("ChannelSyncService: fetching video list for \(youtubeChannelId) (timeout \(Int(timeout)) s)")
 
         // --flat-playlist: metadata only, no actual video downloads.
-        // --print: one tab-separated line per entry (built by YtDlpArguments:
-        // --ignore-config first, `--` before the URL).
-        let output = try await ShellRunner.run(ytDlp, args: arguments, timeout: timeout, background: true)
+        // --print: one tab-separated line per entry (built by YtDlpArguments,
+        // `--` before the URL).
+        let output = try await ShellRunner.run(
+            ytDlp, args: arguments, timeout: timeout,
+            registry: ProcessRegistry.maintenance, background: true, shouldLaunch: shouldLaunch)
         return parse(output: output)
     }
 

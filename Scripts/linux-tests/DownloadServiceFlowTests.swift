@@ -201,6 +201,7 @@ private final class DSFlow {
         service.processStoreOverride = ActiveProcessStore(fileURL: dir.appendingPathComponent("active.json"))
         service.freeBytesProvider = { _ in nil }
         service.clock = { c.now }
+        service.wakeSettleDelay = 0     // production default is 15 s (SC-2)
         service.eventHandler = { [weak self] e in self?.events.append(e) }
 
         await appState.library.load()

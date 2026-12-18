@@ -68,8 +68,32 @@ extension String {
         }
     }
 
+    /// True for a real YouTube channel id: `UC` or `HC` followed by exactly 22
+    /// characters from `[A-Za-z0-9_-]` (24 in all).
+    static func isYouTubeChannelId(_ candidate: String) -> Bool {
+        let bytes = Array(candidate.utf8)
+        guard bytes.count == 24, bytes[1] == 67, bytes[0] == 85 || bytes[0] == 72 else { return false }
+        return bytes.dropFirst(2).allSatisfy { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        }
+    }
+
+    /// The check for a reference a person TYPES (Add Channel / Edit Channel).
+    /// A bare token starting with `UC`/`HC` is routed to
+    /// `/channel/<ref>/videos` (`YtDlpArguments.channelURL`), a page that only
+    /// exists for a real channel id. A handle such as "UCLAathletics" or
+    /// "HCgames" typed without its "@" would be stored, then fail to sync for
+    /// ever with no hint, so it is refused here with the usual "doesn't look
+    /// right" message; "@UCLAathletics" is fine (RB-8).
+    static func isAcceptableTypedYouTubeChannelRef(_ candidate: String) -> Bool {
+        guard isValidYouTubeChannelRef(candidate) else { return false }
+        if candidate.hasPrefix("UC") || candidate.hasPrefix("HC") { return isYouTubeChannelId(candidate) }
+        return true
+    }
+
     var isValidYouTubeVideoId: Bool { String.isValidYouTubeVideoId(self) }
     var isValidYouTubeChannelRef: Bool { String.isValidYouTubeChannelRef(self) }
+    var isAcceptableTypedYouTubeChannelRef: Bool { String.isAcceptableTypedYouTubeChannelRef(self) }
 
     /// Extracts a YouTube video ID from a YouTube URL. Returns nil unless the
     /// candidate is a well-formed id (see `isValidYouTubeVideoId`).

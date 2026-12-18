@@ -37,12 +37,15 @@ func runMediaValidatorTests() {
     checkEqual(verdict(probe(streams: [])), .rejected(.noVideoStream))
     checkEqual(verdict(probe(duration: nil)), .rejected(.invalidDuration))
     checkEqual(verdict(probe(duration: 0)), .rejected(.invalidDuration))
-    checkEqual(verdict(probe(duration: 1.0)), .rejected(.invalidDuration), "must be strictly greater than 1 s")
+    // LM-7: a valid 1-second clip is a video; only a sub-half-second stub is not.
+    checkEqual(verdict(probe(duration: 1.0)), .ok(duration: 1.0), "1.0 s is a valid short clip (was rejected before LM-7)")
+    checkEqual(verdict(probe(duration: 0.4)), .rejected(.invalidDuration), "under 0.5 s is a stub")
     checkEqual(verdict(probe(duration: .infinity)), .rejected(.invalidDuration))
     checkEqual(verdict(probe(duration: .nan)), .rejected(.invalidDuration))
     checkEqual(verdict(probe(duration: 29.9), expected: 60), .rejected(.tooShort(actual: 29.9, expected: 60)))
     checkEqual(verdict(probe(streams: [("audio", "aac")]), mode: .video), .rejected(.noVideoStream))
-    checkEqual(verdict(probe(duration: 0.5), mode: .audio), .rejected(.invalidDuration), "audio mode still needs a duration")
+    checkEqual(verdict(probe(duration: 0.4), mode: .audio), .rejected(.invalidDuration), "audio mode still needs a duration")
+    checkEqual(verdict(probe(duration: nil), mode: .audio), .rejected(.invalidDuration), "audio mode still needs a duration (missing)")
     checkEqual(verdict(probe(format: "matroska,webm"), mode: .audio), .rejected(.wrongContainer(name: "matroska,webm")))
     // Check order: size, container, stream, duration.
     checkEqual(verdict(probe(format: "matroska,webm", duration: nil, size: 10, streams: [])), .rejected(.tooSmall(bytes: 10)))
@@ -151,11 +154,17 @@ func runMediaValidatorTests() {
         check(!ev.isValid, "0-byte file rejected")
         if case .rejected(.unreadable) = ev {} else { check(false, "0-byte file should be unreadable, got \(ev)") }
 
-        // 3a. truncated, moov at the front but < 64 KB left: caught by size.
+        // 3a. truncated to a few KB, moov at the front: never valid. (LM-7: the 64 KB floor
+        // is gone, so the size rule now only catches implausibly small files; a 30 KB
+        // prefix of a 4 s file is 7.5 KB/s and is no longer called truncated by size
+        // alone. 3 KB cannot hold the moov box, or is far below the bytes-per-second floor.)
         let truncSmall = dir + "/trunc-small.mp4"
         if let data = fm.contents(atPath: valid) {
-            _ = fm.createFile(atPath: truncSmall, contents: data.prefix(30_000))
-            checkEqual(validate(truncSmall, expected: 4), .rejected(.tooSmall(bytes: 30_000)), "truncated faststart file")
+            _ = fm.createFile(atPath: truncSmall, contents: data.prefix(3_000))
+            check(!validate(truncSmall, expected: 4).isValid, "truncated faststart file (3 KB)")
+            let tiny = dir + "/trunc-tiny.mp4"
+            _ = fm.createFile(atPath: tiny, contents: data.prefix(800))
+            check(!validate(tiny, expected: 4).isValid, "800-byte prefix")
         } else { check(false, "could not read valid.mp4") }
     } else { check(false, "ffmpeg could not create the valid mp4 fixture") }
 

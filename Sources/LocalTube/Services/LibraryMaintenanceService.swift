@@ -92,8 +92,15 @@ struct LibraryFolderAnalysis: Sendable {
     var libraryReadyCount = 0
     var freeBytes: Int64 = 0
     var libraryBytes: Int64 = 0
+    /// True when the CURRENT library root exists and is a directory right now.
+    /// A move needs it: with the drive unplugged there is nothing to move, and
+    /// pretending otherwise would rewrite every stored path (BA-1).
+    var currentRootReachable = false
 
-    var canMove: Bool { exists && writable && !isCurrentRoot && !isInsideCurrentRoot && !containsCurrentRoot }
+    var canMove: Bool {
+        exists && writable && currentRootReachable
+            && !isCurrentRoot && !isInsideCurrentRoot && !containsCurrentRoot
+    }
     var canAdopt: Bool { exists && matchingChannelFolders > 0 && !isCurrentRoot }
 
     func bridgePayload() -> [String: Any] {
@@ -110,6 +117,7 @@ struct LibraryFolderAnalysis: Sendable {
             "libraryReadyCount": libraryReadyCount,
             "freeBytes": freeBytes,
             "libraryBytes": libraryBytes,
+            "currentRootReachable": currentRootReachable,
             "canMove": canMove,
             "canAdopt": canAdopt,
         ]
@@ -178,6 +186,11 @@ final class LibraryMaintenanceService {
     private(set) var lastScanResult: LibraryScanResult?
     private var thumbnailRegenTask: Task<Void, Never>?
 
+    /// Test seams. The app always uses the shared database and the saved
+    /// settings; tests point these at a temp database and a capture.
+    var databaseProvider: () -> DatabaseService = { DatabaseService.shared }
+    var settingsSaver: (AppSettings) -> Void = { SettingsService.save($0) }
+
     init(appState: AppState? = nil) {
         self.appState = appState
     }
@@ -202,6 +215,9 @@ final class LibraryMaintenanceService {
         + "not re-downloading automatically. Run Verify again after checking the drive."
     }
 
+    nonisolated static let currentRootUnreachableMessage =
+        "The current library folder can't be reached, so it can't be moved."
+
     // MARK: - Verify / Rescan
 
     /// Reconciles the database with the files on disk.
@@ -214,8 +230,12 @@ final class LibraryMaintenanceService {
     /// - `preferCurrentRoot`: when a file exists both at its stored path
     ///   and at the same relative path under the current root, prefer the
     ///   current root (used right after "adopt").
+    /// - `overrideMassMissingHold`: believe the missing count even when it is
+    ///   implausibly high (MM-2). Only an explicit admin choice ("I wiped the
+    ///   library on purpose, download everything again") may set it.
     @discardableResult
-    func verify(requeueMissing: Bool = true, preferCurrentRoot: Bool = false) async -> LibraryScanResult {
+    func verify(requeueMissing: Bool = true, preferCurrentRoot: Bool = false,
+                overrideMassMissingHold: Bool = false) async -> LibraryScanResult {
         guard let appState else { return LibraryScanResult() }
         guard !isScanning else {
             return lastScanResult ?? LibraryScanResult()
@@ -306,7 +326,7 @@ final class LibraryMaintenanceService {
         result.missingFiles = scan.missing.count
         if scan.missing.isEmpty {
             appState.missingRequeueHeld = false
-        } else if Self.shouldHoldRequeue(missing: scan.missing.count, ready: scan.readyVideos) {
+        } else if !overrideMassMissingHold, Self.shouldHoldRequeue(missing: scan.missing.count, ready: scan.readyVideos) {
             // Hold: nothing changes state, nothing is queued. The videos stay
             // `ready` (still playable if the drive comes back).
             result.requeueHeld = true
@@ -315,6 +335,9 @@ final class LibraryMaintenanceService {
             AppLogger.error("Verify: \(scan.missing.count) of \(scan.readyVideos) ready files missing — requeue held back")
         } else {
             appState.missingRequeueHeld = false
+            if overrideMassMissingHold, Self.shouldHoldRequeue(missing: scan.missing.count, ready: scan.readyVideos) {
+                AppLogger.info("Verify: \(scan.missing.count) of \(scan.readyVideos) ready files missing — mass-missing hold overridden by the admin")
+            }
             let now = Date()
             var toEnqueue: [UUID: [Video]] = [:]
             for videoId in scan.missing {
@@ -645,8 +668,8 @@ final class LibraryMaintenanceService {
         let readyPaths = allVideos.filter { $0.downloadState == .ready }.map { $0.localFilePath }
         let folderNames = channels.map { $0.sanitizedFolderName }
 
-        let (exists, writable, matching, free, libraryBytes) = await Task.detached(priority: .utility) {
-            () -> (Bool, Bool, Int, Int64, Int64) in
+        let (exists, writable, matching, free, libraryBytes, rootState) = await Task.detached(priority: .utility) {
+            () -> (Bool, Bool, Int, Int64, Int64, CurrentRootState) in
             let fm = FileManager.default
             let exists = SettingsService.isDirectory(atPath: normalized)
             var writable = false
@@ -672,7 +695,8 @@ final class LibraryMaintenanceService {
             for p in readyPaths where !p.isEmpty {
                 if let size = (try? fm.attributesOfItem(atPath: p)[.size] as? Int64) { bytes += size }
             }
-            return (exists, writable, matching, free, bytes)
+            return (exists, writable, matching, free, bytes,
+                    Self.currentRootState(current: current, candidate: normalized, candidateExists: exists))
         }.value
 
         analysis.exists = exists
@@ -680,7 +704,40 @@ final class LibraryMaintenanceService {
         analysis.matchingChannelFolders = matching
         analysis.freeBytes = free
         analysis.libraryBytes = libraryBytes
+        analysis.currentRootReachable = rootState.reachable
+        // A different spelling of the same place (symlinked folder, case-variant
+        // path) counts exactly like the lexical comparisons above (RM-2).
+        analysis.isCurrentRoot = analysis.isCurrentRoot || rootState.samePlace
+        analysis.isInsideCurrentRoot = analysis.isInsideCurrentRoot || rootState.insideCurrent
+        analysis.containsCurrentRoot = analysis.containsCurrentRoot || rootState.containsCurrent
         return analysis
+    }
+
+    /// How a picked folder relates to the current library root on disk.
+    struct CurrentRootState: Sendable, Equatable {
+        var reachable = false
+        var samePlace = false
+        var insideCurrent = false
+        var containsCurrent = false
+    }
+
+    /// Filesystem look at the current root: is it reachable, and is the
+    /// candidate physically the same folder, inside it, or around it (after
+    /// symlinks and case folding), whatever its path string says?
+    nonisolated static func currentRootState(current: String, candidate: String, candidateExists: Bool) -> CurrentRootState {
+        var state = CurrentRootState()
+        guard !current.isEmpty, SettingsService.isDirectory(atPath: current) else { return state }
+        state.reachable = true
+        guard candidateExists, !candidate.isEmpty else { return state }
+        if LibraryPaths.isSamePhysicalFile(candidate, current) {
+            state.samePlace = true
+            return state
+        }
+        let resolvedCandidate = LibraryPaths.normalize(LibraryPaths.resolvingSymlinks(candidate))
+        let resolvedCurrent = LibraryPaths.normalize(LibraryPaths.resolvingSymlinks(current))
+        state.insideCurrent = LibraryPaths.isPath(resolvedCandidate, under: resolvedCurrent)
+        state.containsCurrent = LibraryPaths.isPath(resolvedCurrent, under: resolvedCandidate)
+        return state
     }
 
     /// Performs the relocation. Always snapshots the database first.
@@ -710,7 +767,8 @@ final class LibraryMaintenanceService {
         switch mode {
         case .move:
             guard analysis.canMove else {
-                if analysis.isCurrentRoot { result.message = "That is already the library folder." }
+                if !analysis.currentRootReachable { result.message = Self.currentRootUnreachableMessage }
+                else if analysis.isCurrentRoot { result.message = "That is already the library folder." }
                 else if analysis.isInsideCurrentRoot { result.message = "The new folder cannot be inside the current library folder." }
                 else if analysis.containsCurrentRoot { result.message = "The new folder cannot contain the current library folder." }
                 else if !analysis.writable { result.message = "LocalTube cannot write to that folder." }
@@ -743,7 +801,7 @@ final class LibraryMaintenanceService {
         await waitForDownloadsToStop(appState)
 
         do {
-            try await DatabaseService.shared.backupDatabase(label: "pre-relocate-\(mode.rawValue)")
+            try await databaseProvider().backupDatabase(label: "pre-relocate-\(mode.rawValue)")
         } catch {
             AppLogger.error("Relocation: database backup failed — \(error.localizedDescription)")
             result.message = "Could not back up the library database: \(error.localizedDescription)"
@@ -751,33 +809,77 @@ final class LibraryMaintenanceService {
             return result
         }
 
+        var stoppedForWatching = false
+        var conflictTotal = 0
         if mode == .move, !oldRoot.isEmpty {
+            // The drive may have gone while the downloads were stopping (BA-1).
+            guard SettingsService.isDirectory(atPath: oldRoot) else {
+                result.message = Self.currentRootUnreachableMessage
+                await appState.downloadService.resumeAfterSuspend()
+                return result
+            }
+            // Both roots are known and saved BEFORE the first file moves, so a
+            // crash half-way leaves a library whose thumbnails, deletions and
+            // path healing already understand the new root (RM-3, LC-13).
+            var early = appState.settings
+            early.rememberLibraryRoot(oldRoot)
+            early.rememberLibraryRoot(newRoot)
+            appState.settings = early
+            settingsSaver(early)
+
+            let database = databaseProvider()
             let channels = appState.channels
             let total = channels.count
             var done = 0
-            for channel in channels {
+            for (index, channel) in channels.enumerated() {
+                // Heavy file I/O must not run under someone's video (GB-6). The
+                // channel in flight always finishes; the rest stay where they
+                // are and a second Move picks them up.
+                if appState.downloadGate.isWatching {
+                    stoppedForWatching = true
+                    result.failedChannels.append(contentsOf: channels[index...].map { $0.displayName })
+                    AppLogger.info("Relocation: a video was opened, \(total - index) channel folder(s) left for later")
+                    break
+                }
                 let name = channel.displayName
                 onRelocationProgress?(done, total, name)
                 let src = channel.folderPath(rootFolder: oldRoot)
                 let dst = channel.folderPath(rootFolder: newRoot)
-                let outcome = await Task.detached(priority: .userInitiated) { () -> MergeOutcome in
+                let outcome = await Task.detached(priority: .utility) { () -> MergeOutcome in
                     Self.moveChannelFolder(from: src, to: dst)
                 }.value
+                conflictTotal += outcome.conflicts.count
                 for conflict in outcome.conflicts where result.conflicts.count < 20 {
                     result.conflicts.append("\(name)/\(conflict)")
+                }
+                // Nothing at the source: only a destination that already holds
+                // this channel's files (an earlier, interrupted Move) justifies
+                // pointing the database at it. Otherwise the rows stay put.
+                var destinationHoldsFiles = false
+                if outcome.sourceMissing {
+                    let stored = Self.storedPaths(of: channel, videos: appState.videos[channel.id] ?? [])
+                    destinationHoldsFiles = await Task.detached(priority: .utility) {
+                        Self.destinationHoldsReferencedFiles(storedPaths: stored, src: src, dst: dst)
+                    }.value
                 }
                 if let moveError = outcome.error {
                     AppLogger.error("Relocation: failed to move \(name): \(moveError)")
                     result.failedChannels.append(name)
-                } else {
-                    result.movedChannels += 1
+                } else if Self.shouldRewritePaths(outcome: outcome, destinationHoldsFiles: destinationHoldsFiles) {
                     do {
-                        let n = try await DatabaseService.shared.rewritePathPrefix(from: src + "/", to: dst + "/")
+                        let n = try await database.rewritePathPrefix(from: src + "/", to: dst + "/")
                         result.rewrittenPaths += n
+                        if !outcome.conflicts.isEmpty {
+                            try await Self.restoreConflictPaths(channel: channel, src: src, dst: dst,
+                                                                conflicts: outcome.conflicts, database: database)
+                        }
+                        result.movedChannels += 1
                     } catch {
                         AppLogger.error("Relocation: path rewrite failed for \(name): \(error.localizedDescription)")
                         result.failedChannels.append(name)
                     }
+                } else {
+                    AppLogger.info("Relocation: \(name) has no folder in the old library to move; its stored paths are left alone")
                 }
                 done += 1
                 onRelocationProgress?(done, total, name)
@@ -790,16 +892,18 @@ final class LibraryMaintenanceService {
         settings.downloadFolderPath = newRoot
         settings.rememberLibraryRoot(newRoot)
         appState.settings = settings
-        SettingsService.save(settings)
+        settingsSaver(settings)
         appState.refreshLibraryFolderAvailability()
 
         // Reload paths from the database so memory matches what was rewritten.
         await appState.library.reloadFromDatabase()
 
         // Adopt / post-move: heal any path the prefix rewrite didn't cover
-        // and pick up the copies under the new root.
+        // and pick up the copies under the new root. Only Adopt prefers the
+        // new root: after a Move a file that exists in both folders is a
+        // conflict whose good copy is the one the database still names (RM-1).
         if mode == .adopt || mode == .move {
-            let scan = await verify(requeueMissing: false, preferCurrentRoot: true)
+            let scan = await verify(requeueMissing: false, preferCurrentRoot: mode == .adopt)
             result.rewrittenPaths += scan.healedPaths
         }
 
@@ -808,11 +912,17 @@ final class LibraryMaintenanceService {
         switch mode {
         case .move:
             result.ok = result.failedChannels.isEmpty
-            result.message = result.ok
-                ? "Moved \(result.movedChannels) channel folder(s) to \(newRoot)."
-                : "Moved \(result.movedChannels) channel folder(s); \(result.failedChannels.count) could not be moved and still live in the previous folder."
-            if !result.conflicts.isEmpty {
-                result.message += " \(result.conflicts.count) file(s) existed in both folders with different contents; both copies were kept."
+            if stoppedForWatching {
+                result.message = "Stopped because a video was opened. Moved \(result.movedChannels) channel folder(s); \(result.failedChannels.count) not moved yet and still in the previous folder. Choose Move again to finish."
+            } else if !result.ok {
+                result.message = "Moved \(result.movedChannels) channel folder(s); \(result.failedChannels.count) could not be moved and still live in the previous folder."
+            } else if result.movedChannels == 0 {
+                result.message = "No channel folders needed moving. The library now points at \(newRoot)."
+            } else {
+                result.message = "Moved \(result.movedChannels) channel folder(s) to \(newRoot)."
+            }
+            if conflictTotal > 0 {
+                result.message += " \(conflictTotal) file(s) existed in both folders with different contents; both copies were kept and those videos still play from the previous folder."
             }
         case .adopt:
             result.ok = true
@@ -842,6 +952,14 @@ final class LibraryMaintenanceService {
         case removeSource
         /// Not provably the same: keep both, report it.
         case keepBoth
+        /// The destination is physically the same file (a symlinked folder, a
+        /// case-variant path, a hard link): there is no second copy, so
+        /// nothing is moved and NOTHING is deleted (RM-2).
+        case alreadyInPlace
+        /// The destination is provably an unfinished copy of the source (its
+        /// bytes are the first bytes of the source): drop it and move the
+        /// complete source into its place (RM-1).
+        case replaceDestination
     }
 
     /// Pure decision. The source is a copy the user may have no other copy
@@ -851,12 +969,19 @@ final class LibraryMaintenanceService {
     ///   • a valid media file (`MediaValidator`) that is at least as big as
     ///     the source (a header-only check cannot see a truncated tail, but a
     ///     truncated copy is always smaller).
-    /// Anything else, including "could not read one of them", keeps both.
+    /// The same physical file is never touched, and a destination that is a
+    /// strict, byte-exact leading part of the source is an interrupted copy
+    /// that the source replaces. Anything else, including "could not read one
+    /// of them", keeps both.
     nonisolated static func mergeAction(sourceSize: Int64, destinationSize: Int64,
                                         contentsIdentical: Bool,
-                                        destinationValid: Bool) -> MergeAction {
+                                        destinationValid: Bool,
+                                        sameFile: Bool = false,
+                                        destinationIsPartialCopy: Bool = false) -> MergeAction {
+        if sameFile { return .alreadyInPlace }
         if sourceSize == destinationSize && contentsIdentical { return .removeSource }
         if destinationValid && destinationSize >= sourceSize && destinationSize > 0 { return .removeSource }
+        if destinationIsPartialCopy && destinationSize >= 0 && destinationSize < sourceSize { return .replaceDestination }
         return .keepBoth
     }
 
@@ -913,23 +1038,36 @@ final class LibraryMaintenanceService {
         var error: String?
         /// Relative paths kept in both places because they differ.
         var conflicts: [String] = []
+        /// There was no folder at the source: nothing was moved.
+        var sourceMissing = false
     }
 
     /// Moves `src` → `dst`, merging into `dst` if it already exists.
     /// A source file is deleted only after `mergeAction` proves the
-    /// destination holds the same data; files that differ stay in the source
-    /// tree (which is then not removed) and are reported as conflicts.
+    /// destination holds the same data, never when the destination is the
+    /// same physical file, and only through `LibraryPaths.isSafeToDelete`;
+    /// files that differ stay in the source tree (which is then not removed)
+    /// and are reported as conflicts.
     nonisolated static func moveChannelFolder(
         from src: String, to dst: String,
         destinationValidator: (String) -> Bool = LibraryMaintenanceService.fileValidatesAsMedia
     ) -> MergeOutcome {
         let fm = FileManager.default
         var outcome = MergeOutcome()
-        guard SettingsService.isDirectory(atPath: src) else { return outcome }   // nothing to move
+        guard SettingsService.isDirectory(atPath: src) else {   // nothing to move
+            outcome.sourceMissing = true
+            return outcome
+        }
         do {
             if !fm.fileExists(atPath: dst) {
                 try fm.createDirectory(atPath: (dst as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
                 try fm.moveItem(atPath: src, toPath: dst)
+                return outcome
+            }
+            // The destination folder IS the source folder under another name
+            // (symlink, case-variant path): the files are already "there".
+            if LibraryPaths.isSamePhysicalFile(src, dst) {
+                AppLogger.info("Relocation: \(dst) is the same folder as \(src); nothing to move")
                 return outcome
             }
             // Merge: walk src recursively, move each file that isn't already present.
@@ -953,15 +1091,40 @@ final class LibraryMaintenanceService {
                     break
                 }
                 if fm.fileExists(atPath: to) {
-                    let srcSize = ((try? fm.attributesOfItem(atPath: from))?[.size] as? NSNumber)?.int64Value ?? 0
-                    let dstSize = ((try? fm.attributesOfItem(atPath: to))?[.size] as? NSNumber)?.int64Value ?? -1
-                    let identical = filesLookIdentical(from, to)
-                    // Only run ffprobe when it can change the answer.
-                    let valid = (!identical && dstSize >= srcSize && dstSize > 0) ? destinationValidator(to) : false
+                    let srcSize = LibraryPaths.fileSize(atPath: from) ?? 0
+                    let dstSize = LibraryPaths.fileSize(atPath: to) ?? -1
+                    let sameFile = LibraryPaths.isSamePhysicalFile(from, to)
+                    // The expensive checks only run when they can change the answer.
+                    let identical = sameFile ? false : filesLookIdentical(from, to)
+                    let valid = (!sameFile && !identical && dstSize >= srcSize && dstSize > 0) ? destinationValidator(to) : false
+                    let partial = (!sameFile && !identical && !valid && dstSize >= 0 && dstSize < srcSize)
+                        ? LibraryPaths.isLeadingPortion(ofFile: from, partial: to) : false
                     switch mergeAction(sourceSize: srcSize, destinationSize: dstSize,
-                                       contentsIdentical: identical, destinationValid: valid) {
+                                       contentsIdentical: identical, destinationValid: valid,
+                                       sameFile: sameFile, destinationIsPartialCopy: partial) {
+                    case .alreadyInPlace:
+                        AppLogger.info("Relocation: \(rel) is the same file in both folders; leaving it")
                     case .removeSource:
+                        guard LibraryPaths.isSafeToDelete(path: from, roots: [src]) else {
+                            AppLogger.error("Relocation: \(rel) is already in the destination but is not safe to delete from the source; leaving it")
+                            break
+                        }
                         try? fm.removeItem(atPath: from)
+                    case .replaceDestination:
+                        // `to` is an unfinished copy of `from`: nothing in it is
+                        // lost by dropping it, and `from` stays until it is moved.
+                        guard LibraryPaths.isSafeToDelete(path: to, roots: [dst]) else {
+                            AppLogger.error("Relocation: \(rel) is unfinished in the destination but not safe to replace; keeping both")
+                            outcome.conflicts.append(rel)
+                            break
+                        }
+                        do {
+                            try fm.removeItem(atPath: to)
+                            try fm.moveItem(atPath: from, toPath: to)
+                            AppLogger.info("Relocation: replaced an unfinished copy of \(rel)")
+                        } catch {
+                            failures.append("\(rel): \(error.localizedDescription)")
+                        }
                     case .keepBoth:
                         AppLogger.error("Relocation: \(rel) exists in both folders with different contents; keeping both")
                         outcome.conflicts.append(rel)
@@ -987,6 +1150,64 @@ final class LibraryMaintenanceService {
         } catch {
             outcome.error = error.localizedDescription
             return outcome
+        }
+    }
+
+    // MARK: - Relocation database rewrite (BA-1, RM-1)
+
+    /// Whether the channel-wide prefix rewrite may run. After a plain move or
+    /// a merge it always may. With NO folder at the source it may only when
+    /// the destination already holds this channel's files (an earlier Move
+    /// that was interrupted before the rewrite); otherwise the rows still
+    /// describe files that were never moved, and rewriting them would hide
+    /// those files behind paths that do not exist.
+    nonisolated static func shouldRewritePaths(outcome: MergeOutcome, destinationHoldsFiles: Bool) -> Bool {
+        guard outcome.error == nil else { return false }
+        return outcome.sourceMissing ? destinationHoldsFiles : true
+    }
+
+    /// Every file path the database stores for a channel (videos, thumbnails,
+    /// banner).
+    nonisolated static func storedPaths(of channel: Channel, videos: [Video]) -> [String] {
+        var out = videos.flatMap { [$0.localFilePath, $0.thumbnailPath] }
+        out.append(channel.bannerPath)
+        return out.filter { !$0.isEmpty }
+    }
+
+    /// True when at least one stored path under `src` has a file at the same
+    /// place under `dst`.
+    nonisolated static func destinationHoldsReferencedFiles(storedPaths: [String], src: String, dst: String) -> Bool {
+        let fm = FileManager.default
+        return storedPaths.contains { stored in
+            guard let rebased = LibraryPaths.rebase(stored, from: src, to: dst) else { return false }
+            return fm.fileExists(atPath: rebased)
+        }
+    }
+
+    /// After the channel-wide prefix rewrite: a file that exists in both
+    /// folders with different contents was NOT moved, so the rows that name it
+    /// go back to the source copy (the one the database vouched for). The
+    /// other copy stays where it is, reported as a conflict.
+    private nonisolated static func restoreConflictPaths(
+        channel: Channel, src: String, dst: String, conflicts: [String], database: DatabaseService
+    ) async throws {
+        let conflictInDestination = Set(conflicts.map { LibraryPaths.normalize((dst as NSString).appendingPathComponent($0)) })
+        let conflictInSource = Set(conflicts.map { LibraryPaths.normalize((src as NSString).appendingPathComponent($0)) })
+        for video in try await database.fetchVideos(forChannelId: channel.id) {
+            let local = video.localFilePath
+            let thumb = video.thumbnailPath
+            let backLocal = !local.isEmpty && conflictInDestination.contains(LibraryPaths.normalize(local))
+            let backThumb = !thumb.isEmpty && conflictInDestination.contains(LibraryPaths.normalize(thumb))
+            guard backLocal || backThumb else { continue }
+            try await database.updateVideoPaths(
+                id: video.id,
+                localFilePath: backLocal ? (LibraryPaths.rebase(local, from: dst, to: src) ?? local) : local,
+                thumbnailPath: backThumb ? (LibraryPaths.rebase(thumb, from: dst, to: src) ?? thumb) : thumb
+            )
+        }
+        // The in-memory channel still has the pre-rewrite banner path.
+        if !channel.bannerPath.isEmpty, conflictInSource.contains(LibraryPaths.normalize(channel.bannerPath)) {
+            try await database.updateChannelBanner(id: channel.id, bannerPath: channel.bannerPath)
         }
     }
 

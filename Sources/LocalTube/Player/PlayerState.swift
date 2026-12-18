@@ -49,11 +49,23 @@ final class PlayerState {
     @ObservationIgnored private var playbackStarted = false
     /// Set when this item's failure was reported (dedupes the two detectors).
     @ObservationIgnored private var failureReported = false
+    /// Whether the playing position may be saved as the resume point: not
+    /// before the item is ready and has been positioned (RP-2).
+    @ObservationIgnored private var resumePolicy = ResumeSavePolicy()
+    /// Tells a real stall from a pause made outside the app (RP-3).
+    @ObservationIgnored private var stallEvidence = StallEvidence()
+    @ObservationIgnored private var stalledObserver: Any?
 
     /// Delays before the 1st, 2nd, 3rd... nudge of one stall episode. They
     /// span the limiter's 30 s window, so a slow drive spin-up gets time to
     /// recover instead of burning all attempts in the first seconds.
     private static let stallNudgeDelaysNanos: [UInt64] = [1_000_000_000, 4_000_000_000, 10_000_000_000]
+
+    /// How long a new item may take to become ready (100 ms steps = 30 s). It
+    /// covers a slow decoder AND a drive that is still spinning up; a volume
+    /// that never answers ends in `reportFailure`, not in a black panel that
+    /// holds the download gate for hours (RP-5).
+    private static let readyWaitSteps = 300
 
     init(appState: AppState? = nil) {
         self.appState = appState
@@ -78,6 +90,12 @@ final class PlayerState {
         stallRefusalLogged = false
         playbackStarted = false
         failureReported = false
+        resumePolicy.reset()
+        stallEvidence.reset()
+        // A stale duration/position from the previous item must not gate
+        // anything (the resume save, the end-of-item check) for this one.
+        duration = 0
+        currentTime = 0
 
         currentVideo = video
 
@@ -100,23 +118,17 @@ final class PlayerState {
         }
     }
 
-    /// Loads the asset, waits for the item, seeks to the resume position and
-    /// starts playback. Every step re-checks that `item` is still the current
+    /// Waits for the item, reads its duration, seeks to the resume position
+    /// and starts playback. Every step re-checks that `item` is still the current
     /// item, so a superseded or stopped load ends silently. A failed or
     /// never-ready item is reported (PL-10) instead of leaving a black panel.
     private func prepareAndStart(item: AVPlayerItem, asset: AVURLAsset, video: Video, startSeconds: Double) async {
-        // Load duration and playback-ready status together. An error here is
-        // not fatal by itself: the item's own status/error is authoritative.
-        let (dur, _) = (try? await asset.load(.duration, .tracks)) ?? (nil, nil)
-        guard !Task.isCancelled, player.currentItem === item else { return }
-        if let dur, dur.isValid, !dur.isIndefinite {
-            self.duration = CMTimeGetSeconds(dur)
-        }
-
-        // Wait for the item to be ready (up to 10 s for slow decoders); a
-        // failed item ends the wait immediately.
+        // Wait for the item to be ready FIRST (it loads its asset on its own);
+        // a failed item ends the wait immediately. This wait is the deadline
+        // for the whole start: nothing before it can block without limit, so a
+        // hung or sleeping volume ends in `reportFailure` (RP-5).
         var waited = 0
-        while item.status == .unknown && waited < 100 {
+        while item.status == .unknown && waited < Self.readyWaitSteps {
             try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms
             guard !Task.isCancelled, player.currentItem === item else { return }
             waited += 1
@@ -127,8 +139,16 @@ final class PlayerState {
             return
         }
         guard item.status == .readyToPlay else {
-            reportFailure(video: video, detail: "the file did not become ready to play within 10 s")
+            reportFailure(video: video, detail: "the file did not become ready to play within \(Self.readyWaitSteps / 10) s")
             return
+        }
+
+        // The asset is loaded by now, so this returns at once. An error here
+        // is not fatal by itself: the item's own status/error is authoritative.
+        let (dur, _) = (try? await asset.load(.duration, .tracks)) ?? (nil, nil)
+        guard !Task.isCancelled, player.currentItem === item else { return }
+        if let dur, dur.isValid, !dur.isIndefinite {
+            self.duration = CMTimeGetSeconds(dur)
         }
 
         if startSeconds > 0 {
@@ -137,6 +157,9 @@ final class PlayerState {
             await player.seek(to: time, toleranceBefore: tol, toleranceAfter: tol)
             guard !Task.isCancelled, player.currentItem === item else { return }
         }
+        // Ready and positioned: from here on the position is the real one and
+        // may be saved as the resume point (RP-2).
+        resumePolicy.markAnchored()
 
         // The user may have paused while the file was loading: honour it.
         guard isPlaying else { return }
@@ -155,6 +178,7 @@ final class PlayerState {
         } else {
             isPlaying = true
             playbackStarted = true
+            stallEvidence.reset()
             player.play()
         }
         showControls()
@@ -183,12 +207,10 @@ final class PlayerState {
         playTask = nil
         cancelStallRecovery()
 
-        // Don't save position if video played to end — it was already reset to 0
+        // `saveResumePosition` refuses a position before the item was ready
+        // (RP-2) and one at the end of the video (it was reset to 0 instead).
         if saveResume {
-            let pos = CMTimeGetSeconds(player.currentTime())
-            if duration <= 0 || pos < duration - 2 {
-                saveResumePosition()
-            }
+            saveResumePosition()
         }
 
         isPlaying = false
@@ -197,6 +219,8 @@ final class PlayerState {
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         playbackStarted = false
+        resumePolicy.reset()
+        stallEvidence.reset()
         currentVideo = nil
         duration = 0
         currentTime = 0
@@ -248,6 +272,7 @@ final class PlayerState {
     private func saveResumePosition() {
         guard let video = currentVideo else { return }
         let pos = CMTimeGetSeconds(player.currentTime())
+        guard resumePolicy.shouldSave(position: pos, duration: duration) else { return }
         appState?.updateResumePosition(videoId: video.id, seconds: pos)
     }
 
@@ -292,7 +317,13 @@ final class PlayerState {
     // log when giving up.
 
     private func timeControlStatusDidChange() {
+        // Playing again: whatever stalled is over.
+        if player.timeControlStatus == .playing { stallEvidence.reset() }
         guard stallRecoveryTask == nil, isStalled() else { return }
+        // Sample the buffer at the moment the pause is seen: after a real
+        // underrun it is empty (or cannot keep up), and by the time the first
+        // nudge is due it may have refilled.
+        sampleBufferForStallEvidence()
         stallRecoveryTask = Task { @MainActor [weak self] in
             var attempt = 0
             while true {
@@ -304,12 +335,28 @@ final class PlayerState {
                     self.stallRecoveryTask = nil
                     return
                 }
+                if attempt == 0 {
+                    self.sampleBufferForStallEvidence()
+                    if !self.stallEvidence.isStall {
+                        // Paused with a healthy buffer and no stall signal:
+                        // someone else paused the player (a media key, an
+                        // audio-route change). Follow it, do not resume it (RP-3).
+                        self.stallRecoveryTask = nil
+                        self.followExternalPause()
+                        return
+                    }
+                }
                 guard self.stallLimiter.registerAttempt(at: ProcessInfo.processInfo.systemUptime) else {
                     if !self.stallRefusalLogged {
                         self.stallRefusalLogged = true
                         AppLogger.error("Player: playback keeps stalling; giving up on automatic recovery for now")
                     }
                     self.stallRecoveryTask = nil
+                    // No more nudges: show the truth (paused) so the icon and
+                    // the idle policy match what the viewer sees, and one key
+                    // press resumes (RP-3, RP-5).
+                    self.isPlaying = false
+                    self.showControls()
                     return
                 }
                 self.stallRefusalLogged = false
@@ -318,6 +365,28 @@ final class PlayerState {
                 attempt += 1
             }
         }
+    }
+
+    private func sampleBufferForStallEvidence() {
+        guard let item = player.currentItem else { return }
+        stallEvidence.noteBuffer(bufferEmpty: item.isPlaybackBufferEmpty,
+                                 likelyToKeepUp: item.isPlaybackLikelyToKeepUp)
+    }
+
+    /// The player was paused from outside the app while the user wanted
+    /// playback: the intent follows reality (icon, idle policy), and the
+    /// pause counts as someone being there.
+    private func followExternalPause() {
+        AppLogger.info("Player: paused from outside the app; following it instead of resuming")
+        isPlaying = false
+        onUserInteraction?()
+        showControls()
+    }
+
+    /// `AVPlayerItemPlaybackStalled` for the current item: unmistakable stall evidence.
+    private func itemDidStall(itemId: ObjectIdentifier) {
+        guard let item = player.currentItem, ObjectIdentifier(item) == itemId else { return }
+        stallEvidence.noteStalledNotification()
     }
 
     /// Paused although the user wants playback, mid-item, and healthy.
@@ -349,6 +418,19 @@ final class PlayerState {
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { @Sendable [weak self] _, _ in
             Task { @MainActor [weak self] in
                 self?.timeControlStatusDidChange()
+            }
+        }
+
+        // The item's own "I ran out of data" signal, kept as stall evidence.
+        stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let stalledItem = note.object as? AVPlayerItem else { return }
+            let itemId = ObjectIdentifier(stalledItem)
+            Task { @MainActor [weak self] in
+                self?.itemDidStall(itemId: itemId)
             }
         }
 
@@ -390,14 +472,17 @@ final class PlayerState {
     }
 
     nonisolated func cleanup() {
-        let (timeToken, endObserver) = MainActor.assumeIsolated {
-            (timeObserverToken, itemEndObserver)
+        let (timeToken, endObserver, stalledToken) = MainActor.assumeIsolated {
+            (timeObserverToken, itemEndObserver, stalledObserver)
         }
         if let timeToken {
             player.removeTimeObserver(timeToken)
         }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let stalledToken {
+            NotificationCenter.default.removeObserver(stalledToken)
         }
         MainActor.assumeIsolated {
             tearDownMonitoring()

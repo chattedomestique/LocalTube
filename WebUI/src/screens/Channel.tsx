@@ -12,6 +12,7 @@ import { activateOnKey } from '../lib/a11y'
 import { useEscapeKey } from '../lib/useEscapeKey'
 import { useNow } from '../lib/useNow'
 import { usePlaybackActive } from '../lib/usePlaybackMode'
+import FocusScope from '../components/FocusScope'
 
 // Video sort modes for the channel grid/list. Persisted per-app in
 // localStorage so the choice survives navigation.
@@ -1118,107 +1119,111 @@ function ChannelScreen({ channel }: { channel: ChannelModel }) {
 
       {/* Delete channel confirm modal */}
       {showDeleteConfirm && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 480, padding: '44px 40px' }}>
-            <div style={{
-              width: 72,
-              height: 72,
-              borderRadius: 20,
-              background: 'rgba(248,113,113,0.1)',
-              border: '1px solid rgba(248,113,113,0.25)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginBottom: 16,
-            }}>
-              <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
-                <path d="M3 6H21M8 6V4H16V6M10 11V17M14 11V17" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                <path d="M5 6L6 20H18L19 6" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
-            <h2 style={{ fontSize: 26, marginBottom: 8 }}>Delete "{channel.displayName}"?</h2>
-            <p style={{ fontSize: 18, color: 'var(--text-secondary)', marginBottom: 24 }}>
-              This will remove the channel and all its videos from LocalTube. Downloaded files will also be deleted.
-            </p>
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button
-                autoFocus
-                className="lt-btn-secondary"
-                onClick={() => setShowDeleteConfirm(false)}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Cancel
-              </button>
-              <button
-                className="lt-btn-destructive"
-                onClick={handleDeleteChannel}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Delete Channel
-              </button>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 480, padding: '44px 40px' }}>
+              <div style={{
+                width: 72,
+                height: 72,
+                borderRadius: 20,
+                background: 'rgba(248,113,113,0.1)',
+                border: '1px solid rgba(248,113,113,0.25)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: 16,
+              }}>
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
+                  <path d="M3 6H21M8 6V4H16V6M10 11V17M14 11V17" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d="M5 6L6 20H18L19 6" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </div>
+              <h2 style={{ fontSize: 26, marginBottom: 8 }}>Delete "{channel.displayName}"?</h2>
+              <p style={{ fontSize: 18, color: 'var(--text-secondary)', marginBottom: 24 }}>
+                This will remove the channel and all its videos from LocalTube. Downloaded files will also be deleted.
+              </p>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button
+                  autoFocus
+                  className="lt-btn-secondary"
+                  onClick={() => setShowDeleteConfirm(false)}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="lt-btn-destructive"
+                  onClick={handleDeleteChannel}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Delete Channel
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
       )}
 
       {/* Add videos modal */}
       {showAddVideos && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="channel-add-videos-title" style={{ width: 600, padding: '40px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
-              <div>
-                <h2 id="channel-add-videos-title" style={{ fontSize: 26, marginBottom: 4 }}>Add Videos</h2>
-                <p style={{ fontSize: 18, color: 'var(--text-secondary)' }}>
-                  Paste YouTube URLs, one per line.
-                </p>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="channel-add-videos-title" style={{ width: 600, padding: '40px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
+                <div>
+                  <h2 id="channel-add-videos-title" style={{ fontSize: 26, marginBottom: 4 }}>Add Videos</h2>
+                  <p style={{ fontSize: 18, color: 'var(--text-secondary)' }}>
+                    Paste YouTube URLs, one per line.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="lt-btn-ghost"
+                  aria-label="Close"
+                  onClick={closeAddVideos}
+                  style={{ padding: '6px 8px' }}
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
+                    <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                  </svg>
+                </button>
               </div>
-              <button
-                type="button"
-                className="lt-btn-ghost"
-                aria-label="Close"
-                onClick={closeAddVideos}
-                style={{ padding: '6px 8px' }}
-              >
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
-                  <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-                </svg>
-              </button>
-            </div>
-            <textarea
-              autoFocus
-              className="lt-input"
-              aria-label="YouTube URLs"
-              value={urlInput}
-              onChange={e => setUrlInput(e.target.value)}
-              placeholder={"https://youtube.com/watch?v=...\nhttps://youtube.com/watch?v=..."}
-              rows={8}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 17 }}
-            />
-            {urlInput.trim().length > 0 && (
-              <p role="status" style={{ fontSize: 15, marginTop: 10, color: addPlan.urls.length > 0 ? 'var(--text-secondary)' : 'var(--destructive)' }}>
-                {planSummary(addPlan)}
-              </p>
-            )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
-              <button
-                type="button"
-                className="lt-btn-secondary"
-                onClick={closeAddVideos}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="lt-btn-primary"
-                onClick={handleAddVideos}
-                disabled={addPlan.urls.length === 0}
-                style={{ opacity: addPlan.urls.length === 0 ? 0.4 : 1 }}
-              >
-                Queue Downloads
-              </button>
+              <textarea
+                autoFocus
+                className="lt-input"
+                aria-label="YouTube URLs"
+                value={urlInput}
+                onChange={e => setUrlInput(e.target.value)}
+                placeholder={"https://youtube.com/watch?v=...\nhttps://youtube.com/watch?v=..."}
+                rows={8}
+                style={{ fontFamily: 'ui-monospace, monospace', fontSize: 17 }}
+              />
+              {urlInput.trim().length > 0 && (
+                <p role="status" style={{ fontSize: 15, marginTop: 10, color: addPlan.urls.length > 0 ? 'var(--text-secondary)' : 'var(--destructive)' }}>
+                  {planSummary(addPlan)}
+                </p>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
+                <button
+                  type="button"
+                  className="lt-btn-secondary"
+                  onClick={closeAddVideos}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="lt-btn-primary"
+                  onClick={handleAddVideos}
+                  disabled={addPlan.urls.length === 0}
+                  style={{ opacity: addPlan.urls.length === 0 ? 0.4 : 1 }}
+                >
+                  Queue Downloads
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
       )}
 
       {/* Remove video confirm — deleting removes the file, so ask first.
@@ -1507,7 +1512,7 @@ function RowDownloadState({
     && video.downloadState === 'queued'
     && (!gate || gate.kind === 'open')
   const shown: Video = live ? { ...video, downloadState: 'downloading' } : video
-  const status = itemStatus(shown, gate, now)
+  const status = itemStatus(shown, gate, now, undefined, state.nowPlayingVideoId !== undefined)
   const isError = video.downloadState === 'error'
 
   if (video.downloadState === 'ready') {

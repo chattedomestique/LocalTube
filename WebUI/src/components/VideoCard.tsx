@@ -420,6 +420,7 @@ function PendingVideoCard(props: Props) {
         <DownloadBadge
           video={video}
           gate={gate}
+          playing={state.nowPlayingVideoId !== undefined}
           onRetry={props.onRetry}
           onRemove={props.onDelete}
         />

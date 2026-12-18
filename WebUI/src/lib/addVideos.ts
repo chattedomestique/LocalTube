@@ -16,6 +16,37 @@ const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
  *  (M11); longer pastes are sent in several messages so none is dropped. */
 export const MAX_URLS_PER_MESSAGE = 50
 
+/** Swift's `BridgeInputLimits.acceptableVideoURL` silently drops a pasted
+ *  line that is longer than this many characters (grapheme clusters) or that
+ *  holds a control character (BA-9 / RB-7). Mirrored here so the number shown
+ *  to the parent is the number Swift will really add. */
+export const MAX_URL_LENGTH = 300
+/** Cc (U+0000-001F, U+007F-009F) plus the line / paragraph separators. */
+function hasControlCharacter(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029) return true
+  }
+  return false
+}
+
+/** Swift's `String.count` counts grapheme clusters, never more than the UTF-16
+ *  length, so a string of at most MAX_URL_LENGTH units is always fine. */
+function characterCount(text: string): number {
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    return Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)).length
+  }
+  return Array.from(text).length
+}
+
+/** Would Swift accept this (already trimmed) line? */
+export function isAcceptableUrlLength(text: string): boolean {
+  // Swift also trims U+0085, which JS `trim()` leaves alone.
+  const t = text.replace(/^\u0085+|\u0085+$/g, '')
+  if (t === '' || hasControlCharacter(t)) return false
+  return t.length <= MAX_URL_LENGTH || characterCount(t) <= MAX_URL_LENGTH
+}
+
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
 const BARE_YOUTUBE_HOST = /^(?:www\.|m\.)?(?:youtube\.com|youtu\.be)\//i
 
@@ -76,6 +107,9 @@ export interface AddVideosPlan {
   alreadyInChannel: number
   /** Links repeated within the paste itself. */
   repeatedInPaste: number
+  /** YouTube links Swift would refuse: over `MAX_URL_LENGTH` characters or
+   *  holding a control character. Not sent, not counted as added. */
+  tooLong: number
 }
 
 /** Splits `input` into lines and classifies each against the channel's
@@ -83,7 +117,7 @@ export interface AddVideosPlan {
 export function planAddVideos(input: string, existingIds: Iterable<string>): AddVideosPlan {
   const existing = new Set(existingIds)
   const seen = new Set<string>()
-  const plan: AddVideosPlan = { urls: [], notYouTube: 0, alreadyInChannel: 0, repeatedInPaste: 0 }
+  const plan: AddVideosPlan = { urls: [], notYouTube: 0, alreadyInChannel: 0, repeatedInPaste: 0, tooLong: 0 }
 
   for (const line of input.split('\n')) {
     const text = line.trim()
@@ -92,10 +126,20 @@ export function planAddVideos(input: string, existingIds: Iterable<string>): Add
     if (id === null) { plan.notYouTube++; continue }
     if (existing.has(id)) { plan.alreadyInChannel++; continue }
     if (seen.has(id)) { plan.repeatedInPaste++; continue }
+    // The string that is sent (with "https://" added where it was missing)
+    // is what Swift measures. A refused link does not reserve its id: a
+    // shorter link to the same video later in the paste still counts.
+    const url = normalizeVideoUrl(text)
+    if (!isAcceptableUrlLength(url)) { plan.tooLong++; continue }
     seen.add(id)
-    plan.urls.push(normalizeVideoUrl(text))
+    plan.urls.push(url)
   }
   return plan
+}
+
+/** "1 link was too long to use." / "3 links were too long to use." */
+export function tooLongSentence(n: number): string {
+  return `${n} ${n === 1 ? 'link was' : 'links were'} too long to use.`
 }
 
 /** "2 new · 1 already added · 1 not a YouTube video" — live feedback while
@@ -107,6 +151,7 @@ export function planSummary(plan: AddVideosPlan): string {
   const dup = plan.alreadyInChannel + plan.repeatedInPaste
   if (dup > 0) parts.push(`${dup} already added`)
   if (plan.notYouTube > 0) parts.push(`${plan.notYouTube} not a YouTube video`)
+  if (plan.tooLong > 0) parts.push(`${plan.tooLong} ${plan.tooLong === 1 ? 'link' : 'links'} too long to use`)
   return parts.join(' · ')
 }
 
@@ -124,7 +169,8 @@ function skippedSentence(plan: AddVideosPlan): string {
   const dup = plan.alreadyInChannel + plan.repeatedInPaste
   if (dup > 0) parts.push(`${dup} already added`)
   if (plan.notYouTube > 0) parts.push(`${plan.notYouTube} not a YouTube video`)
-  return parts.length > 0 ? ` Skipped: ${parts.join(', ')}.` : ''
+  const skipped = parts.length > 0 ? ` Skipped: ${parts.join(', ')}.` : ''
+  return plan.tooLong > 0 ? `${skipped} ${tooLongSentence(plan.tooLong)}` : skipped
 }
 
 /** "at 11:00 PM" / "tomorrow at 1:00 AM" — reads after "start downloading". */
@@ -144,6 +190,19 @@ function parseIso(iso: string | undefined): Date | null {
  * will download on their own.
  */
 export function addVideosToast(
+  plan: AddVideosPlan,
+  gate: DownloadGateInfo | undefined,
+  now: Date,
+): { message: string; kind: ToastKind } {
+  const toast = gateToast(plan, gate, now)
+  // Links that were refused deserve more than a green "success" toast.
+  if (plan.tooLong > 0 && (toast.kind === 'success' || toast.kind === 'info')) {
+    return { message: toast.message, kind: 'warning' }
+  }
+  return toast
+}
+
+function gateToast(
   plan: AddVideosPlan,
   gate: DownloadGateInfo | undefined,
   now: Date,

@@ -74,6 +74,11 @@ struct DownloadGateInputs: Equatable, Sendable {
     var dependencies = DependencyHealth.unknown
     var freeBytes: Int64? = nil   // nil = unknown -> must NOT block
     var minFreeBytes: Int64 = 5 * 1_073_741_824
+    /// The last sample put the disk in the low state; it stays there until
+    /// free space has recovered by `DownloadGateEvaluator.lowDiskHysteresisBytes`
+    /// above the floor (no flapping around the threshold). Maintained by the
+    /// gate; a plain `false` is the stateless behaviour.
+    var lowDiskLatched = false
 }
 
 enum DownloadGateState: Equatable, Sendable {
@@ -88,13 +93,35 @@ enum DownloadGateState: Equatable, Sendable {
 }
 
 enum DownloadGateEvaluator {
+    /// Free space must climb this far ABOVE the floor before a low-disk hold
+    /// lifts (the download itself eats space; without it the verdict would
+    /// flip on every sample near the threshold).
+    static let lowDiskHysteresisBytes: Int64 = 1_073_741_824
+
+    /// Enter below the floor; once low, leave only at floor + 1 GiB. Unknown
+    /// free space never blocks.
+    static func isLowDisk(freeBytes: Int64?, minFreeBytes: Int64, latched: Bool) -> Bool {
+        guard let free = freeBytes else { return false }
+        if free < minFreeBytes { return true }
+        return latched && free < releaseThreshold(minFreeBytes: minFreeBytes)
+    }
+
+    /// The free space at which a low-disk hold lifts.
+    static func releaseThreshold(minFreeBytes: Int64) -> Int64 {
+        minFreeBytes > Int64.max - lowDiskHysteresisBytes ? Int64.max : minFreeBytes + lowDiskHysteresisBytes
+    }
+
     /// Priority: watching > library > dependencies > disk > window. Pure and total.
     static func evaluate(_ i: DownloadGateInputs, now: Date, calendar: Calendar) -> DownloadGateState {
         if i.isWatching { return .pausedWatching }
         if !i.libraryAvailable { return .pausedLibraryUnavailable }
         if case .missing(let m) = i.dependencies { return .pausedDependencies(missing: m) }
-        if let free = i.freeBytes, free < i.minFreeBytes {
-            return .pausedLowDisk(freeBytes: free, neededBytes: i.minFreeBytes)
+        if let free = i.freeBytes,
+           isLowDisk(freeBytes: free, minFreeBytes: i.minFreeBytes, latched: i.lowDiskLatched) {
+            // Inside the recovery band the number the parent should see is the
+            // release threshold ("needs 6 GB"), not the floor it already exceeds.
+            let needed = free < i.minFreeBytes ? i.minFreeBytes : releaseThreshold(minFreeBytes: i.minFreeBytes)
+            return .pausedLowDisk(freeBytes: free, neededBytes: needed)
         }
         guard i.schedule.enabled else { return .open(closesAt: nil) }
         if i.schedule.window.isOpen(at: now, calendar: calendar) {

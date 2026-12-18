@@ -59,10 +59,7 @@ enum DownloadFailureClassifier {
     /// video. `wasStalled` (inactivity watchdog) is transient unless the
     /// output says something more specific.
     static func classify(errorLines: [String], exitCode: Int32?, wasStalled: Bool) -> DownloadFailureKind {
-        let text = errorLines.joined(separator: "\n")
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .lowercased()
+        let text = normalized(errorLines)
         func has(_ needles: [String]) -> Bool { needles.contains { text.contains($0) } }
 
         if has(environmentSignatures) { return .environment }
@@ -75,6 +72,27 @@ enum DownloadFailureClassifier {
         // problem (missing/non-executable yt-dlp), not the video's.
         if exitCode == launchFailedExitCode && errorLines.isEmpty && !wasStalled { return .environment }
         return .transient
+    }
+
+    /// For a failure classified `.environment`: true when the whole machine is
+    /// at fault (disk full, volume gone/read-only, tool missing), false when
+    /// only this video's path is (permission denied, I/O error on its file).
+    /// Unknown text is systemic: holding the queue is the safe default. A
+    /// systemic failure keeps the video queued and opens the breaker; a
+    /// path-specific one is counted against the video and parks it after the
+    /// transient budget, so one poison file cannot starve the queue (HB-1).
+    static func isSystemicEnvironment(errorLines: [String]) -> Bool {
+        let text = normalized(errorLines)
+        if systemicEnvironmentSignatures.contains(where: { text.contains($0) }) { return true }
+        if pathSpecificEnvironmentSignatures.contains(where: { text.contains($0) }) { return false }
+        return true
+    }
+
+    private static func normalized(_ lines: [String]) -> String {
+        lines.joined(separator: "\n")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .lowercased()
     }
 
     /// Short English message for the card / log. The WebUI localises by kind;
@@ -106,8 +124,32 @@ enum DownloadFailureClassifier {
         "unable to open for writing", "read-only file system", "[errno 30]",
         "input/output error", "[errno 5]", "[errno 13]", "permission denied",
         "no such file or directory: '/volumes",
+        // A yanked volume: macOS reports ENXIO / ENODEV once the node is gone
+        // (LC-6) before the unmount notification reaches the app.
+        "[errno 6]", "device not configured", "[errno 19]", "no such device",
         "could not be launched", "ffmpeg not found", "ffmpeg is not installed",
         "ffprobe and ffmpeg not found", "binary not found",
+    ]
+
+    /// Environment failures that say the MACHINE is at fault for every video
+    /// (disk full, library volume gone or read-only, a tool missing). Only
+    /// these may open the queue-wide circuit breaker (HB-1).
+    private static let systemicEnvironmentSignatures = [
+        "no space left on device", "[errno 28]", "disk full",
+        "read-only file system", "[errno 30]",
+        "no such file or directory: '/volumes",
+        "[errno 6]", "device not configured", "[errno 19]", "no such device",
+        "could not be launched", "ffmpeg not found", "ffmpeg is not installed",
+        "ffprobe and ffmpeg not found", "binary not found",
+    ]
+
+    /// Environment failures that are specific to one video's path: a root-
+    /// owned leftover, a bad sector, a folder that cannot be created. Retrying
+    /// the same video cannot help the others, and the same video must not
+    /// starve them.
+    private static let pathSpecificEnvironmentSignatures = [
+        "input/output error", "[errno 5]", "[errno 13]", "permission denied",
+        "unable to open for writing",
     ]
 
     private static let rateLimitSignatures = [

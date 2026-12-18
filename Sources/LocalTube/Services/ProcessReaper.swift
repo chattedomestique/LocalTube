@@ -22,6 +22,11 @@ import Glibc
 //
 // Why the process is killed rather than paused (SIGSTOP): see PLAN D2 and the
 // header of ShellRunner.swift.
+//
+// A second, independent net (`sweepLegacyOrphans`, UP-7) finds children that
+// no record knows about — e.g. the ffmpeg merge a build without this reaper
+// left running when it quit — by what they are doing (our yt-dlp / ffmpeg,
+// working on a file inside our library, parent gone) rather than by pid.
 
 /// One persisted "we started this child" record.
 struct ActiveProcessRecord: Codable, Equatable {
@@ -146,6 +151,10 @@ struct LiveProcessInfo: Equatable {
     var startTime: Date
     /// Full command line as `ps` prints it (executable path first).
     var command: String
+    /// `ps` prints local wall-clock time. During the repeated hour of a DST
+    /// fall-back the same reading means two instants an hour apart; this is
+    /// the one `startTime` is not. nil for every unambiguous time.
+    var alternateStartTime: Date? = nil
 
     /// Lower-cased basename of the first command token, e.g. `python3.12`.
     var executableName: String {
@@ -159,16 +168,18 @@ protocol LiveProcessInspector {
     func inspect(pid: pid_t) -> LiveProcessInfo?
 }
 
-/// `ps -p <pid> -o lstart=,command=` with a fixed C locale so `lstart` is
-/// always `Thu Dec 18 10:20:30 2026` regardless of the user's language.
+/// `ps -ww -p <pid> -o lstart=,command=` with a fixed C locale so `lstart` is
+/// always `Thu Dec 18 10:20:30 2026` regardless of the user's language. `-ww`
+/// lifts the width limit BSD/procps `ps` applies to the command column when
+/// the output is not a terminal, so a long Homebrew interpreter path is not
+/// cut into something `isDownloadTool` no longer recognises (LC-7).
 struct PsProcessInspector: LiveProcessInspector {
     func inspect(pid: pid_t) -> LiveProcessInfo? {
-        // pid is an Int32 we format ourselves: no untrusted text reaches the shell.
+        // Direct exec, no shell; pid is an Int32 we format ourselves. `ps -p`
+        // prints nothing when the pid does not exist.
         guard pid > 0, let ps = ShellRunner.systemPS(),
-              let result = ShellRunner.captureSync("LC_ALL=C LANG=C \(ps) -p \(pid) -o lstart=,command="),
-              result.succeeded   // ps exits 1 when the pid does not exist
+              let text = ShellRunner.captureDirect(ps, arguments: ["-ww", "-p", "\(pid)", "-o", "lstart=,command="])
         else { return nil }
-        let text = result.output
         guard let line = text.split(whereSeparator: { $0 == "\n" }).first else { return nil }
         return Self.parse(line: String(line))
     }
@@ -202,7 +213,26 @@ struct PsProcessInspector: LiveProcessInspector {
         comps.hour = clock[0]; comps.minute = clock[1]; comps.second = clock[2]
         guard let start = calendar.date(from: comps) else { return nil }
         let command = rest.drop(while: { $0 == " " || $0 == "\t" }).trimmingCharacters(in: .whitespaces)
-        return LiveProcessInfo(startTime: start, command: command)
+        return LiveProcessInfo(
+            startTime: start,
+            command: command,
+            alternateStartTime: ambiguousAlternate(of: start, components: comps, calendar: calendar)
+        )
+    }
+
+    /// The other instant that prints as the same wall-clock time, if any: the
+    /// repeated hour of a DST fall-back (01:30 happens twice) is resolved by
+    /// `Calendar.date(from:)` to ONE reading, `ps` may have meant the other.
+    private static func ambiguousAlternate(of start: Date, components: DateComponents, calendar: Calendar) -> Date? {
+        for delta in [3600.0, -3600.0, 1800.0, -1800.0] {
+            let other = start.addingTimeInterval(delta)
+            let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: other)
+            if c.year == components.year, c.month == components.month, c.day == components.day,
+               c.hour == components.hour, c.minute == components.minute, c.second == components.second {
+                return other
+            }
+        }
+        return nil
     }
 }
 
@@ -222,14 +252,16 @@ enum OrphanDecision {
     }
 
     /// True only when `record` still describes `live`: the pid is alive, runs a
-    /// download tool and started within 5 s of the record. Anything else is a
-    /// recycled pid (or a process that already ended) and must be left alone.
+    /// download tool and started within 5 s of the record (either reading of an
+    /// ambiguous DST-repeated local time counts). Anything else is a recycled
+    /// pid (or a process that already ended) and must be left alone.
     /// `now` is accepted for call-site symmetry and future use; the decision
     /// itself is clock-independent so a clock change cannot cause a wrong kill.
     static func shouldKill(record: ActiveProcessRecord, live: LiveProcessInfo?, now: Date = Date()) -> Bool {
         guard let live, record.pid > 1 else { return false }
         guard isDownloadTool(executableName: live.executableName) else { return false }
-        return abs(live.startTime.timeIntervalSince(record.startTime)) <= startTimeTolerance
+        let starts = [live.startTime] + (live.alternateStartTime.map { [$0] } ?? [])
+        return starts.contains { abs($0.timeIntervalSince(record.startTime)) <= startTimeTolerance }
     }
 }
 
@@ -260,5 +292,128 @@ enum ProcessReaper {
         }
         store.removeAll()
         return killed
+    }
+}
+
+// MARK: Legacy orphan sweep (UP-7)
+
+/// One row of `ps -A -o pid=,ppid=,command=`.
+struct ProcessListEntry: Equatable {
+    var pid: pid_t
+    var ppid: pid_t
+    var command: String
+}
+
+protocol ProcessLister {
+    /// nil when the process list could not be read.
+    func list() -> [ProcessListEntry]?
+}
+
+struct PsProcessLister: ProcessLister {
+    func list() -> [ProcessListEntry]? {
+        guard let ps = ShellRunner.systemPS(),
+              let text = ShellRunner.captureDirect(ps, arguments: ["-A", "-ww", "-o", "pid=,ppid=,command="], timeout: 2)
+        else { return nil }
+        return LegacyOrphanSweep.parse(psOutput: text)
+    }
+}
+
+/// Decides whether a process is a leftover of OUR downloader that no record
+/// knows about: a build without the reaper (1.0.37 kills only yt-dlp's own pid
+/// when it quits) can leave yt-dlp's ffmpeg merge running under launchd, still
+/// writing `<name>.temp.mp4` that the resumed download is about to write too.
+///
+/// Deliberately strict — a wrong match kills somebody's process, a miss costs
+/// one recoverable download: ALL of these must hold
+///   * its parent is gone (`ppid` is launchd/init);
+///   * the executable is yt-dlp, a python running yt-dlp, or an ffmpeg that is
+///     writing one of yt-dlp's in-progress files (`.part`, `.temp.`, `.ytdl`,
+///     `.f<digits>.<ext>`); ffprobe only reads and is never matched;
+///   * its command line names a path inside one of our library roots.
+enum LegacyOrphanSweep {
+
+    static func parse(psOutput: String) -> [ProcessListEntry] {
+        var entries: [ProcessListEntry] = []
+        for line in psOutput.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            var rest = Substring(line)
+            var fields: [String] = []
+            while fields.count < 2 {
+                rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+                guard !rest.isEmpty else { break }
+                let token = rest.prefix(while: { $0 != " " && $0 != "\t" })
+                fields.append(String(token))
+                rest = rest.dropFirst(token.count)
+            }
+            guard fields.count == 2, let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]) else { continue }
+            let command = rest.trimmingCharacters(in: .whitespaces)
+            guard !command.isEmpty else { continue }
+            entries.append(ProcessListEntry(pid: pid, ppid: ppid, command: command))
+        }
+        return entries
+    }
+
+    private static func isInProgressFile(_ lowercasedCommand: String) -> Bool {
+        if lowercasedCommand.contains(".part") || lowercasedCommand.contains(".temp.")
+            || lowercasedCommand.contains(".ytdl") { return true }
+        return lowercasedCommand.range(of: #"\.f[0-9]+\.[a-z0-9]+"#, options: .regularExpression) != nil
+    }
+
+    static func isLegacyOrphan(
+        _ entry: ProcessListEntry,
+        libraryRoots: [String],
+        orphanParents: Set<pid_t> = [1],
+        ownPid: pid_t = getpid()
+    ) -> Bool {
+        guard entry.pid > 1, entry.pid != ownPid, orphanParents.contains(entry.ppid) else { return false }
+        let lower = entry.command.lowercased()
+        let first = entry.command.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
+        let name = (first.split(separator: "/").last.map(String.init) ?? first).lowercased()
+
+        let ours: Bool
+        if name.hasPrefix("yt-dlp") {
+            ours = true
+        } else if name.hasPrefix("python") {
+            ours = lower.contains("yt-dlp")
+        } else if name.hasPrefix("ffmpeg") {
+            ours = isInProgressFile(lower)
+        } else {
+            ours = false
+        }
+        guard ours else { return false }
+
+        return libraryRoots.contains { root in
+            var trimmed = root
+            while trimmed.count > 1, trimmed.hasSuffix("/") { trimmed.removeLast() }
+            guard trimmed.count > 1 else { return false }   // "" and "/" would match everything
+            return entry.command.contains(trimmed + "/")
+        }
+    }
+}
+
+extension ProcessReaper {
+    /// Stops every orphaned yt-dlp / ffmpeg of ours that no persisted record
+    /// covers (see `LegacyOrphanSweep`). Safe to run at every launch, right
+    /// after `reapOrphans` and before downloads resume; blocks (≤ ~2.5 s per
+    /// orphan) until they are gone. Returns the pids that were stopped.
+    ///
+    /// `libraryRoots` are the library folders LocalTube writes to (the current
+    /// root and `knownLibraryRoots`). `terminate` defaults to a synchronous tree
+    /// kill; tests inject a fake, and `orphanParents` lets them use a parent
+    /// other than launchd.
+    @discardableResult
+    static func sweepLegacyOrphans(
+        libraryRoots: [String],
+        lister: ProcessLister = PsProcessLister(),
+        orphanParents: Set<pid_t> = [1],
+        terminate: (pid_t) -> Void = { ShellRunner.terminateTreeAndWait(pid: $0, timeout: 2) }
+    ) -> [pid_t] {
+        guard !libraryRoots.isEmpty, let entries = lister.list() else { return [] }
+        var stopped: [pid_t] = []
+        for entry in entries where LegacyOrphanSweep.isLegacyOrphan(entry, libraryRoots: libraryRoots, orphanParents: orphanParents) {
+            AppLogger.info("ProcessReaper: stopping leftover \(entry.command.prefix(120)) (pid \(entry.pid)) from an earlier run")
+            terminate(entry.pid)
+            stopped.append(entry.pid)
+        }
+        return stopped
     }
 }

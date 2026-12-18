@@ -2,15 +2,12 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { useAppStore } from '../store'
 import type { Video } from '../types'
 import {
-  countDownloads,
-  describeGate,
-  describeUnknownGate,
   failureNextStep,
   failureReason,
   formatClock,
   itemStatus,
 } from '../lib/downloadStatus'
-import { useNow } from '../lib/useNow'
+import { useDownloadDescription } from '../lib/useDownloadDescription'
 import { Thumb } from './VideoCard'
 import { StatusGlyph } from './DownloadBadge'
 
@@ -42,8 +39,8 @@ export default function DownloadsPopover({
   onChangeSchedule?: () => void
 }) {
   const { state, send } = useAppStore()
-  const { downloadGate: gate, videos, channels } = state
-  const now = useNow()
+  const { videos, channels } = state
+  const { gate, now, playing, desc } = useDownloadDescription()
   const panelRef = useRef<HTMLDivElement>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
 
@@ -73,9 +70,6 @@ export default function DownloadsPopover({
   useEffect(() => {
     panelRef.current?.focus()
   }, [])
-
-  const counts = useMemo(() => countDownloads(videos), [videos])
-  const desc = gate ? describeGate(gate, counts, now) : describeUnknownGate(counts)
 
   const { active, upNext, failed } = useMemo(() => {
     const order = new Map(channels.map((c, i) => [c.id, i] as const))
@@ -139,7 +133,7 @@ export default function DownloadsPopover({
           <div style={{ fontSize: 14, color: 'var(--text-primary)' }}>No downloads waiting.</div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
             {scheduleOn
-              ? "Add videos to a channel and they'll download during the night window."
+              ? "Add videos to a channel and they'll download during the download window."
               : "Add videos to a channel and they'll download soon."}
           </div>
         </div>
@@ -172,7 +166,7 @@ export default function DownloadsPopover({
       {upNext.length > 0 && (
         <Section title={`Up next (${upNext.length})`}>
           {upNext.slice(0, MAX_UP_NEXT_ROWS).map(({ video, channelName }) => {
-            const status = itemStatus(video, gate, now)
+            const status = itemStatus(video, gate, now, undefined, playing)
             return (
               <DownloadRow
                 key={video.id}

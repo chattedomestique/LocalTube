@@ -220,7 +220,8 @@ func runAppStateSyncTests() async {
         { try ChannelResolverService.channelIdArguments(videoURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ") },
     ] {
         let args = (try? build()) ?? []
-        checkEqual(args.first ?? "", "--ignore-config")
+        // UP-1: the owner's yt-dlp config (cookies, proxy) must keep working, as in 1.0.37.
+        check(!args.isEmpty && !args.contains("--ignore-config"), "resolver args do not pass --ignore-config: \(args)")
         check(args.count >= 3 && args[args.count - 2] == "--" && args.last?.hasPrefix("https://") == true,
               "`--` immediately before the single URL operand: \(args)")
     }
@@ -386,16 +387,22 @@ func runAppStateSyncTests() async {
     checkEqual(f5.appState.videosForChannel(ch5.id).filter { $0.downloadState == .ready }.count, 17)
     check(f5.appState.downloadQueue.filter { $0.isLive }.count == 3)
 
+    // MM-1: the mass-missing judgement is library-wide, so this scenario lives in
+    // its own library: a channel that is 100 % missing makes the WHOLE library
+    // suspect, which is exactly what must stop the single-file heal below
+    // from being believed in the shared fixture.
     suite("requeueMissingAndFailed: a volume swap (mass missing) leaves everything alone")
-    let ch6 = f5.addSourceChannel(name: "Swapped", ref: "UCbbbbbbbbbbbbbbbbbbbbbb")
+    let f5b = await ASSFixture()
+    let ch6 = f5b.addSourceChannel(name: "Swapped", ref: "UCbbbbbbbbbbbbbbbbbbbbbb")
     for i in 1...20 {
-        let path = (ch6.videosPath(rootFolder: f5.root) as NSString).appendingPathComponent("\(assId(100 + i))-BBBB\(String(format: "%04d", i)).mp4")
-        f5.appState.addVideo(Video(channelId: ch6.id, youtubeVideoId: assId(100 + i), title: "s\(i)", localFilePath: path,
-                                   downloadState: .ready, downloadProgress: 1))      // none of these files exist
+        let path = (ch6.videosPath(rootFolder: f5b.root) as NSString).appendingPathComponent("\(assId(100 + i))-BBBB\(String(format: "%04d", i)).mp4")
+        f5b.appState.addVideo(Video(channelId: ch6.id, youtubeVideoId: assId(100 + i), title: "s\(i)", localFilePath: path,
+                                    downloadState: .ready, downloadProgress: 1))      // none of these files exist
     }
-    let n6 = await f5.appState.requeueMissingAndFailed(in: ch6)
+    let n6 = await f5b.appState.requeueMissingAndFailed(in: ch6)
     checkEqual(n6, 0, "20 of 20 missing > max(5, 25%): held back")
-    check(f5.appState.videosForChannel(ch6.id).allSatisfy { $0.downloadState == .ready }, "states untouched")
+    check(f5b.appState.videosForChannel(ch6.id).allSatisfy { $0.downloadState == .ready }, "states untouched")
+    await f5b.teardown()
 
     suite("requeueMissingAndFailed: honours the hold set by verify()")
     let chHeld = f5.addSourceChannel(name: "Held", ref: "UCdddddddddddddddddddddd")

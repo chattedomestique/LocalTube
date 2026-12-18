@@ -68,18 +68,36 @@ enum OutputNaming {
     /// base name ending in `-<uuid8>`, so another video whose title merely
     /// contains `-<8 hex>` somewhere does not match. Case-insensitive (APFS
     /// is, and old names were written from `uuidString`).
-    static func belongsToVideo(fileName: String, uuid8: String) -> Bool {
+    ///
+    /// `youtubeId` (LM-6): uuid8 is only 32 random bits, so two videos of one
+    /// channel can share it. A file named `<otherId>-<uuid8>` whose id is a
+    /// DIFFERENT valid YouTube id then belongs to that other video and is not
+    /// ours. Old title-slug names are lower-case, so only an id that carries an
+    /// upper-case letter or `_` is treated as certainly foreign; slug names
+    /// (and every name when `youtubeId` is nil) keep matching.
+    static func belongsToVideo(fileName: String, uuid8: String, youtubeId: String? = nil) -> Bool {
         guard uuid8.count == 8 else { return false }
-        let base = stem(of: fileName).lowercased()
+        let stemName = stem(of: fileName)
+        let base = stemName.lowercased()
         let tail = suffix(uuid8: uuid8).lowercased()
-        return base.count > tail.count && base.hasSuffix(tail)
+        guard base.count > tail.count && base.hasSuffix(tail) else { return false }
+        return !belongsToOtherId(base: stemName, youtubeId: youtubeId)
+    }
+
+    /// True when `base` is exactly `<11-char valid id>-<8 chars>` with an id
+    /// that cannot be an old title slug and is not `youtubeId`.
+    private static func belongsToOtherId(base: String, youtubeId: String?) -> Bool {
+        guard let youtubeId, isValidYouTubeId(youtubeId), base.utf8.count == 11 + 9 else { return false }
+        let prefix = String(base.prefix(11))
+        guard prefix != youtubeId, isValidYouTubeId(prefix) else { return false }
+        return prefix.utf8.contains { ($0 >= 65 && $0 <= 90) || $0 == 95 }   // A-Z or "_"
     }
 
     /// True when `fileName` is the video's *final* media file: base ends in
     /// `-<uuid8>` and the whole remainder is a single allowed extension (so
     /// `x-ID.mp4` qualifies, `x-ID.mp4.part` and `x-ID.temp.mp4` do not).
-    static func isFinalFile(fileName: String, uuid8: String, extensions: Set<String>) -> Bool {
-        guard belongsToVideo(fileName: fileName, uuid8: uuid8) else { return false }
+    static func isFinalFile(fileName: String, uuid8: String, extensions: Set<String>, youtubeId: String? = nil) -> Bool {
+        guard belongsToVideo(fileName: fileName, uuid8: uuid8, youtubeId: youtubeId) else { return false }
         let remainder = fileName.dropFirst(stem(of: fileName).count)   // ".mp4"
         guard remainder.hasPrefix(".") else { return false }
         let ext = remainder.dropFirst().lowercased()
@@ -87,6 +105,31 @@ enum OutputNaming {
     }
 
     // MARK: Adoption of in-flight old-scheme files
+
+    /// One listing of a directory, indexed by the 8-character key every video
+    /// file carries (`<base>-<uuid8>`), so N videos cost one `contentsOfDirectory`
+    /// plus N dictionary lookups instead of N listings (UP-4/GB-9). Value type,
+    /// safe to build off the main actor.
+    struct DirectorySnapshot: Sendable {
+        let directory: String
+        /// lower-cased last 8 characters of the base name -> file names
+        fileprivate let namesByKey: [String: [String]]
+        /// Every entry name of the directory, in listing order.
+        let allNames: [String]
+        var isEmpty: Bool { allNames.isEmpty }
+    }
+
+    /// nil when the directory cannot be listed (missing, unreadable).
+    static func snapshot(of directory: String) -> DirectorySnapshot? {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return nil }
+        var index: [String: [String]] = [:]
+        for name in names {
+            let base = stem(of: name).lowercased()
+            guard base.count > 9 else { continue }
+            index[String(base.suffix(8)), default: []].append(name)
+        }
+        return DirectorySnapshot(directory: directory, namesByKey: index, allNames: names)
+    }
 
     /// Looks in `directory` for files left by an earlier attempt for this
     /// video under the old title-based scheme (or the new one) and returns
@@ -99,15 +142,22 @@ enum OutputNaming {
     /// different bases exist (e.g. two earlier titles), the one with a
     /// finished `.mp4` wins, else the one with the most bytes on disk, else
     /// the lexicographically smallest, so the choice is deterministic.
-    static func adoptExisting(in directory: String, uuid8: String) -> String? {
+    static func adoptExisting(in directory: String, uuid8: String, youtubeId: String? = nil) -> String? {
+        guard uuid8.count == 8, let snap = snapshot(of: directory) else { return nil }
+        return adoptExisting(in: snap, uuid8: uuid8, youtubeId: youtubeId)
+    }
+
+    /// `adoptExisting` over an already-taken listing (see `snapshot(of:)`).
+    static func adoptExisting(in snapshot: DirectorySnapshot, uuid8: String, youtubeId: String? = nil) -> String? {
         guard uuid8.count == 8,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return nil }
+              let candidates = snapshot.namesByKey[uuid8.lowercased()] else { return nil }
+        let directory = snapshot.directory
 
         var basesByLower: [String: String] = [:]   // lowercased base -> actual base
         var bytes: [String: Int64] = [:]
         var hasFinal: Set<String> = []
 
-        for name in names where belongsToVideo(fileName: name, uuid8: uuid8) {
+        for name in candidates where belongsToVideo(fileName: name, uuid8: uuid8, youtubeId: youtubeId) {
             let rest = String(name.dropFirst(stem(of: name).count)).lowercased()   // e.g. ".mp4.part"
             guard isDownloadArtifact(rest) else { continue }
             let base = stem(of: name)
@@ -129,6 +179,23 @@ enum OutputNaming {
         }.first
         guard let key = winner, let base = basesByLower[key] else { return nil }
         return (directory as NSString).appendingPathComponent(base + ".mp4")
+    }
+
+    /// Names (from `names`) of this video's PARTIAL download artefacts that are
+    /// not part of the finished `finalFileName`: `.part`, `.ytdl`, `.temp`,
+    /// `.temp.mp4`, `.fNNN.*` fragments, under the winning base or under an
+    /// earlier title's base (UP-3). Never a finished `.mp4`, a thumbnail or
+    /// another video's file. Pure; the caller deletes with the containment check.
+    static func staleArtifactNames(in names: [String], uuid8: String, youtubeId: String?,
+                                   keepingFinalFileName finalFileName: String) -> [String] {
+        let keep = finalFileName.lowercased()
+        return names.filter { name in
+            guard belongsToVideo(fileName: name, uuid8: uuid8, youtubeId: youtubeId),
+                  name.lowercased() != keep else { return false }
+            let rest = String(name.dropFirst(stem(of: name).count)).lowercased()
+            guard rest != ".mp4", isDownloadArtifact(rest) else { return false }
+            return true
+        }
     }
 
     /// The suffix after the base that marks a yt-dlp download artefact of an

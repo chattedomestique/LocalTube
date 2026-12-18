@@ -30,17 +30,34 @@ final class DownloadGate {
     /// Fired synchronously, on the main actor, inside the call that changed the verdict.
     @ObservationIgnored
     var onStateChange: (@MainActor (_ old: DownloadGateState, _ new: DownloadGateState) -> Void)?
-    /// Fired once each time the verdict goes `.closedOutsideWindow` -> `.open`
-    /// (a real window opening, not the end of a watching/library pause, and
-    /// not the very first verdict after launch's `configure`).
+    /// Fired once each time the SCHEDULE WINDOW opens (closed -> open at the
+    /// wall clock, schedule enabled), whatever the verdict is at that moment:
+    /// a window that opens while a video plays, the library is gone or tools
+    /// are missing must still trigger the nightly check, or that night's
+    /// discovery is lost (LC-2). Not fired for the very first `configure`, for
+    /// the end of a pause (the window was already open) or with the schedule
+    /// disabled (the staleness catch-up covers that).
     @ObservationIgnored
     var onWindowOpened: (@MainActor () -> Void)?
+    /// Fired on every `playerDidAppear()` whose verdict did not change (the
+    /// published verdict can lag the real one by up to a timer tick, so no
+    /// `onStateChange` fires): the engine must still kill anything running
+    /// (SC-11).
+    @ObservationIgnored
+    var onPlayerAppeared: (@MainActor () -> Void)?
+    /// Fired after every boundary/heartbeat timer tick (about every 60 s while
+    /// the app runs): the shell's cheap periodic work (staleness catch-up,
+    /// in-window retry, dependency re-check) hangs off it.
+    @ObservationIgnored
+    var onHeartbeat: (@MainActor () -> Void)?
 
     // MARK: Private state
 
     @ObservationIgnored private var tracker: WatchingTracker
     @ObservationIgnored private var configured = false
     @ObservationIgnored private var started = false
+    /// Was the schedule window open at the last evaluation? nil until configured.
+    @ObservationIgnored private var lastWindowOpen: Bool?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private let nowProvider: @Sendable () -> Date
     @ObservationIgnored private let calendarProvider: @Sendable () -> Calendar
@@ -63,6 +80,10 @@ final class DownloadGate {
 
     /// True ONLY while the player panel is on screen (no grace). Used for UI-event deferral.
     var isPlayerVisible: Bool { tracker.playerVisible }
+
+    /// The gate's clock (injected in tests), so everything scheduled off the
+    /// gate shares one notion of "now".
+    var now: Date { nowProvider() }
 
     /// Nearest time the verdict can change by itself (window boundary or grace end).
     var nextTransition: Date? {
@@ -96,13 +117,17 @@ final class DownloadGate {
         configured = true
         inputs.schedule = settings.downloadSchedule
         inputs.minFreeBytes = settings.minFreeBytes
+        refreshLowDiskLatch()
         apply(reason: "configure", allowWindowOpened: wasConfigured)
     }
 
-    /// IMMEDIATE; idempotent (calling twice == once).
+    /// IMMEDIATE; idempotent (calling twice == once). Always reaches the
+    /// engine: if the verdict did not change (the published one was stale) the
+    /// `onPlayerAppeared` hook still kills whatever is running.
     func playerDidAppear() {
         tracker.playerOpened()
-        apply(reason: "player appeared")
+        let changed = apply(reason: "player appeared")
+        if !changed { onPlayerAppeared?() }
     }
 
     /// Starts the release grace; idempotent (a second call must not extend the grace).
@@ -123,7 +148,16 @@ final class DownloadGate {
 
     func setFreeBytes(_ bytes: Int64?) {
         inputs.freeBytes = bytes
+        refreshLowDiskLatch()
         apply(reason: "free space")
+    }
+
+    /// Low-disk hysteresis: the latch follows the samples (enter below the
+    /// floor, leave at floor + 1 GiB), independent of which hold is showing,
+    /// so a watching pause in between does not forget it.
+    private func refreshLowDiskLatch() {
+        inputs.lowDiskLatched = DownloadGateEvaluator.isLowDisk(
+            freeBytes: inputs.freeBytes, minFreeBytes: inputs.minFreeBytes, latched: inputs.lowDiskLatched)
     }
 
     /// Wake, timezone/clock change, heartbeat tick, manual.
@@ -140,22 +174,42 @@ final class DownloadGate {
         return DownloadGateEvaluator.evaluate(i, now: now, calendar: calendarProvider())
     }
 
-    private func apply(reason: String, allowWindowOpened: Bool = true) {
+    /// Returns true when the published verdict changed.
+    @discardableResult
+    private func apply(reason: String, allowWindowOpened: Bool = true) -> Bool {
         let new = evaluateNow()
-        inputs.isWatching = tracker.isWatching(at: nowProvider())
+        let now = nowProvider()
+        inputs.isWatching = tracker.isWatching(at: now)
         let old = state
-        if new != old {
+        let changed = new != old
+        if changed {
             state = new
             AppLogger.info("Gate: \(Self.describe(old).kind) -> \(Self.describe(new).kind) (\(reason))")
             onStateChange?(old, new)
-            if allowWindowOpened, case .closedOutsideWindow = old, case .open = new {
+        }
+        // The window's own edge, independent of every other hold (LC-2).
+        if configured {
+            let windowOpen = inputs.schedule.enabled
+                && inputs.schedule.window.isOpen(at: now, calendar: calendarProvider())
+            let wasOpen = lastWindowOpen
+            lastWindowOpen = windowOpen
+            if allowWindowOpened, wasOpen == false, windowOpen {
+                AppLogger.info("Gate: download window opened (\(reason))")
                 onWindowOpened?()
             }
         }
         if started { armTimer() }
+        return changed
     }
 
     // MARK: Timer (boundary + heartbeat in one)
+
+    /// One timer firing: re-evaluate, then let the shell run its periodic work.
+    /// Internal so tests can drive it without a RunLoop.
+    func tick() {
+        reevaluate(reason: "tick")
+        onHeartbeat?()
+    }
 
     func start() {
         guard !started else { return }
@@ -181,7 +235,7 @@ final class DownloadGate {
         interval = max(min(interval, cap), floor)
         let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             // The timer is added to the main run loop, so this runs on the main thread.
-            MainActor.assumeIsolated { self?.reevaluate(reason: "tick") }
+            MainActor.assumeIsolated { self?.tick() }
         }
         t.tolerance = 1
         RunLoop.main.add(t, forMode: .common)

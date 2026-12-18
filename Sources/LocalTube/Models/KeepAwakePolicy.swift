@@ -14,6 +14,11 @@ import Foundation
 //   * library unavailable / dependencies missing / disk low -> no (nothing
 //     can progress; let the Mac sleep)
 //
+// The decision is only as good as its triggers: the shell re-evaluates it on
+// every gate verdict change, every queue mutation (`AppState.onQueueMayHaveChanged`:
+// a manual check or an added channel queues videos while the gate is merely
+// closed), wake and a 30 s guard tick (SC-1, RE-1, LC-4).
+//
 // The switch has no `default:` on purpose: a new gate state must be decided here.
 
 enum KeepAwakePolicy {

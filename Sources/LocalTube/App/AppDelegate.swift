@@ -59,8 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var folderPollTimer: Timer?
     private var libraryGuardTimer: Timer?
     /// `startLibraryServices` is not re-entrant (a launch run and a quick
-    /// reconnect must not overlap).
-    private var libraryServicesRunning = false
+    /// reconnect must not overlap), but a request that arrives mid-run is
+    /// queued and the run repeats once instead of being dropped (RA-6, LC-9).
+    private var libraryServicesGuard = RerunGuard()
 
     // MARK: - Lifecycle
 
@@ -162,13 +163,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the resumed downloads may actually start; the sync is class B work and
     /// defers itself while a video is being watched.
     private func startLibraryServices(appState: AppState, emitter: BridgeEventEmitter, syncReason: String) async {
-        guard !libraryServicesRunning else {
-            AppLogger.info("Library services already running — skipping duplicate start (\(syncReason))")
+        // A mount notification can arrive while the launch task is still in
+        // the dependency check or the reaper: the library is not loaded yet
+        // and the launch run will do all of this itself.
+        guard appState.libraryIsHealthy else {
+            AppLogger.info("Library services not started (\(syncReason)): the library is not loaded yet")
             return
         }
-        libraryServicesRunning = true
-        defer { libraryServicesRunning = false }
+        guard libraryServicesGuard.begin(reason: syncReason) else {
+            AppLogger.info("Library services already running — will run once more afterwards (\(syncReason))")
+            return
+        }
+        var reason: String? = syncReason
+        while let current = reason {
+            await runLibraryServices(appState: appState, emitter: emitter, syncReason: current)
+            reason = libraryServicesGuard.finish()
+        }
+    }
 
+    private func runLibraryServices(appState: AppState, emitter: BridgeEventEmitter, syncReason: String) async {
         guard appState.refreshLibraryFolderAvailability() else {
             AppLogger.error("Library folder unavailable at launch: \(appState.settings.downloadFolderPath ?? "<none>")")
             emitter.emitStateUpdate(appState)
@@ -182,8 +195,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.downloadService.classifyLegacyFailures()
 
         if appState.settings.downloadFolderPath != nil {
-            let scan = await appState.maintenance.verify(requeueMissing: true)
-            emitter.emitLibraryScanCompleted(result: scan)
+            if appState.downloadGate.isWatching {
+                // Verify stats every library file on the disk the child is
+                // watching from: postpone it until watching ends (RA-5).
+                appState.deferVerifyUntilIdle()
+            } else {
+                let scan = await appState.maintenance.verify(requeueMissing: true)
+                emitter.emitLibraryScanCompleted(result: scan)
+            }
         }
 
         await appState.downloadService.resumePendingDownloads()
@@ -211,12 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceObserverTokens.append(workspaceCenter.addObserver(
             forName: NSWorkspace.didMountNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.recheckLibraryAvailability(reason: "volume mounted") }
+            Task { @MainActor [weak self] in await self?.recheckLibraryAvailability(reason: "volume mounted") }
         })
         workspaceObserverTokens.append(workspaceCenter.addObserver(
             forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.recheckLibraryAvailability(reason: "volume unmounted") }
+            Task { @MainActor [weak self] in await self?.recheckLibraryAvailability(reason: "volume unmounted") }
         })
 
         // Clock set, time zone changed, the calendar day rolled over (also
@@ -232,7 +251,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 forName: name, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.appState?.downloadGate.reevaluate(reason: reason)
+                    guard let appState = self?.appState else { return }
+                    appState.downloadGate.reevaluate(reason: reason)
+                    // A new day is also when an overdue check for new videos
+                    // is caught up (covers a disabled schedule and a Mac that
+                    // slept through the window).
+                    if name == .NSCalendarDayChanged { appState.calendarDayDidChange() }
                 }
             })
         }
@@ -255,9 +279,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleSystemWake() {
         guard let appState else { return }
         AppLogger.info("System woke from sleep")
-        recheckLibraryAvailability(reason: "wake")
+        Task { [weak self] in await self?.recheckLibraryAvailability(reason: "wake") }
         appState.downloadGate.reevaluate(reason: "wake")
         appState.downloadService.restartActiveDownloadsAfterWake()
+        // Due retries, missing tools that may be back, and the overdue check
+        // for new videos once the network has had a moment.
+        appState.systemDidWake()
         updateKeepAwake()
     }
 
@@ -267,11 +294,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// change: gone → the gate pauses and kills running downloads (it is fed
     /// by `refreshLibraryFolderAvailability`) and polling starts; back → the
     /// same services as at launch run again. A no-op when nothing changed.
-    private func recheckLibraryAvailability(reason: String) {
+    private func recheckLibraryAvailability(reason: String) async {
         guard let appState else { return }
-        let wasAvailable = appState.libraryFolderAvailable
-        let nowAvailable = appState.refreshLibraryFolderAvailability()
-        guard wasAvailable != nowAvailable else { return }
+        // The stat runs off the main actor (a stalled network share must not
+        // freeze the UI); `changed` is judged when the answer arrives (RA-7).
+        let probe = await appState.probeLibraryFolderAvailability()
+        let nowAvailable = probe.available
+        guard probe.changed else { return }
         AppLogger.info("Library folder availability changed (\(reason)): \(nowAvailable ? "reachable" : "gone")")
 
         let emitter = windowController?.bridge.emitter
@@ -295,7 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let appState = self.appState else { return }
-                self.recheckLibraryAvailability(reason: "folder poll")
+                await self.recheckLibraryAvailability(reason: "folder poll")
                 // Something else (the Retry button) may already have noticed
                 // the folder is back: nothing left to poll for.
                 if appState.libraryFolderAvailable { self.stopFolderPolling() }
@@ -308,18 +337,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         folderPollTimer = nil
     }
 
-    /// Cheap safety net behind the mount/unmount notifications: while videos
-    /// are queued, look at the folder every 30 s (one directory stat).
+    /// Cheap safety net behind the mount/unmount notifications. Every tick it
+    /// re-evaluates keep-awake (a queue that grew without anyone noticing must
+    /// still hold the Mac awake, SC-1); while videos are queued and no video is
+    /// playing it also looks at the folder (one directory stat, off the main
+    /// actor, RA-7).
     private func startLibraryGuardTimer() {
         guard libraryGuardTimer == nil else { return }
         libraryGuardTimer = Timer.scheduledTimer(
             withTimeInterval: Self.libraryGuardInterval, repeats: true
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let appState = self.appState,
-                      appState.libraryFolderAvailable,
+                guard let self, let appState = self.appState else { return }
+                self.updateKeepAwake()
+                guard appState.libraryFolderAvailable,
+                      !appState.downloadGate.isPlayerVisible,
                       appState.downloadService.pendingCount > 0 else { return }
-                self.recheckLibraryAvailability(reason: "periodic check")
+                await self.recheckLibraryAvailability(reason: "periodic check")
             }
         }
     }
@@ -354,7 +388,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         libraryGuardTimer = nil
         if let appState {
             appState.downloadGate.onWindowOpened = nil
+            appState.downloadGate.onHeartbeat = nil
+            appState.downloadGate.onPlayerAppeared = nil
             appState.onGateVerdictChanged = nil
+            appState.onQueueMayHaveChanged = nil
+            appState.onDeferredVerifyReady = nil
             // Stops the gate's timer first: a verdict flip during shutdown
             // must not start a download.
             appState.downloadGate.stop()
@@ -364,9 +402,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // next launch. Videos go back to `queued` with their progress and
             // `.part` kept — nothing is marked failed (L1).
             appState.downloadService.suspendAllForQuit()
+            // The writes queued in the last moments (the videos just put back
+            // to `queued`, a pasted batch of URLs, a resume position) are
+            // committed by an ordered background consumer: wait for it, bounded,
+            // before the process exits (LC-10).
+            flushPersistenceBeforeExit(appState, timeout: 1.5)
         }
         keepAwake.release()
         AppLogger.info("LocalTube terminating")
+    }
+
+    /// Spins the main run loop until the library's ordered write queue has
+    /// drained or `timeout` passes. `flushPersistence()` resumes on the main
+    /// actor, so a blocking semaphore wait here would deadlock until the
+    /// timeout; pumping the run loop lets it finish.
+    private func flushPersistenceBeforeExit(_ appState: AppState, timeout: TimeInterval) {
+        final class Done: @unchecked Sendable { var value = false }
+        let done = Done()
+        Task { @MainActor in
+            await appState.library.flushPersistence()
+            done.value = true
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !done.value && Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        if !done.value { AppLogger.error("Quit: persistence queue did not drain within \(timeout) s") }
     }
 
     // MARK: - Menu Actions
@@ -375,9 +436,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.terminate(nil)
     }
 
+    /// Admin-only menu commands behave like the bridge's admin-only messages:
+    /// without an admin session nothing runs and the PIN prompt is offered
+    /// instead (BA-4). Returns true when the command may run.
+    private func requireAdminForMenu() -> Bool {
+        guard let appState, let windowController else { return false }
+        if appState.isAdminSession { return true }
+        appState.requestAdminFromShell()
+        windowController.bridge.emitter.emitStateUpdate(appState)
+        return false
+    }
+
     @objc private func openSettings() {
-        // Only allow settings access from editor mode — tell the WebView to navigate
-        guard let wc = windowController else { return }
+        // Settings live in the Admin shell: from the viewer (or the edit
+        // layer) the shortcut asks for the PIN / promotes instead of painting
+        // a parent-only screen in the child's UI (BA-5).
+        guard let appState, let wc = windowController else { return }
+        if appState.appMode != .editor {
+            appState.requestAdminFromShell()
+            wc.bridge.emitter.emitStateUpdate(appState)
+            // Still not in Admin: the PIN prompt is up; the parent opens
+            // Settings again once inside.
+            guard appState.appMode == .editor else { return }
+        }
         wc.bridge.emitter.emit("navigateTo", payload: ["screen": "settings"])
     }
 
@@ -386,12 +467,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if appState.appMode == .editor {
             appState.exitEditorMode()
         } else {
-            appState.requestEditorMode()
+            // Same steps as the bridge's `requestEditorMode`: resets a stale
+            // "edit" intent and promotes straight from the edit layer (BA-6).
+            appState.requestAdminFromShell()
         }
         windowController.bridge.emitter.emitStateUpdate(appState)
     }
 
+    @objc private func checkForUpdatesFromMenu() {
+        guard requireAdminForMenu(), let appState else { return }
+        // An update check opens windows and fetches: not over a playing video.
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("Check for Updates (menu) skipped — the player is open")
+            return
+        }
+        updaterController.checkForUpdates(nil)
+    }
+
     @objc private func verifyLibrary() {
+        guard requireAdminForMenu() else { return }
         guard let appState, let windowController else { return }
         // Class B work: never starts while the player is up.
         guard !appState.downloadGate.isPlayerVisible else {
@@ -408,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func revealLibraryFolder() {
+        guard requireAdminForMenu() else { return }
         guard let appState,
               let path = appState.settings.downloadFolderPath,
               SettingsService.isDirectory(atPath: path) else { return }
@@ -415,6 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func revealLogs() {
+        guard requireAdminForMenu() else { return }
         guard let logs = try? AppSupportDirectory.logsDirectory() else { return }
         NSWorkspace.shared.activateFileViewerSelecting([logs])
     }
@@ -437,9 +533,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "About LocalTube", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Check for Updates…",
-                        action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+                        action: #selector(checkForUpdatesFromMenu),
                         keyEquivalent: "")
-            .target = updaterController
+            .target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
             .target = self
@@ -537,18 +633,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Settings → About → "Check for Updates…" goes through Sparkle's
         // standard updater controller (same as the app-menu item).
         appState.checkForUpdatesHandler = { [weak self] in
+            // Never over a playing video (the bridge already requires Admin).
+            guard self?.appState?.downloadGate.isPlayerVisible != true else { return }
             self?.updaterController.checkForUpdates(nil)
         }
 
-        // The download window just OPENED (not the end of a watching or
-        // library pause): this is the daily "check for new videos". It
-        // replaces the old midnight observer, so the check happens at the
-        // start of whatever window the parent configured. `autoSync…` defers
-        // itself while a video is being watched.
+        // A queue that grows while the window is closed must still hold the
+        // Mac awake until the window opens (SC-1, RE-1, LC-4).
+        appState.onQueueMayHaveChanged = { [weak self] in self?.updateKeepAwake() }
+
+        // A verify postponed while a video played runs when watching ends.
+        appState.onDeferredVerifyReady = { [weak self] in
+            guard let self, let appState = self.appState,
+                  let emitter = self.windowController?.bridge.emitter else { return }
+            Task { @MainActor in
+                emitter.emitLibraryScanStarted()
+                let scan = await appState.maintenance.verify(requeueMissing: true)
+                emitter.emitLibraryScanCompleted(result: scan)
+                emitter.emitStateUpdate(appState)
+            }
+        }
+
+        // The download window just OPENED (the schedule's edge, whatever else
+        // holds the gate at that moment): retry due failures and run the daily
+        // "check for new videos". The check defers itself while a video is
+        // being watched and is replayed when watching ends. A staleness
+        // catch-up (wake, day change, gate heartbeat) covers the cases where
+        // the edge is never seen (Mac asleep, schedule disabled).
         appState.downloadGate.onWindowOpened = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, let appState = self.appState else { return }
-                await appState.autoSyncSourceChannels(reason: "download window opened")
+                await appState.windowDidOpen()
                 self.windowController?.bridge.emitter.emitStateUpdate(appState)
             }
         }

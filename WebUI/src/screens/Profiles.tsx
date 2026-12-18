@@ -7,6 +7,7 @@ import ColorPicker from '../components/ColorPicker'
 import { colorHex, DEFAULT_PROFILE_COLOR } from '../lib/profileColors'
 import { activateOnKey } from '../lib/a11y'
 import { useEscapeKey } from '../lib/useEscapeKey'
+import FocusScope from '../components/FocusScope'
 
 // Profiles tab content. The top bar (tabs + Exit) is provided by
 // EditorShell — this component renders only the sidebar + detail body.
@@ -376,98 +377,102 @@ export default function Profiles() {
 
       {/* Add profile modal */}
       {showAdd && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-label="New profile" style={{ width: 460, padding: 32 }}>
-            <h2 style={{ fontSize: 20, marginBottom: 18 }}>New Profile</h2>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="New profile" style={{ width: 460, padding: 32 }}>
+              <h2 style={{ fontSize: 20, marginBottom: 18 }}>New Profile</h2>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 18 }}>
-              <ProfileAvatar
-                profile={{ name: newName || '?', icon: newIcon, color: newColor, emoji: undefined }}
-                size={72}
-              />
-              <input
-                value={newName}
-                onChange={e => setNewName(e.target.value)}
-                placeholder="Name (e.g. Alice)"
-                autoFocus
-                onKeyDown={e => {
-                  if (e.key === 'Enter') handleAdd()
-                  if (e.key === 'Escape') setShowAdd(false)
-                }}
-                style={{
-                  flex: 1,
-                  fontSize: 16,
-                  background: 'var(--surface-el)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 10,
-                  padding: '12px 14px',
-                  color: 'var(--text-primary)',
-                  outline: 'none',
-                }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div>
-                <p className="lt-label" style={{ marginBottom: 8 }}>Color</p>
-                <ColorPicker value={newColor} onChange={setNewColor} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 18 }}>
+                <ProfileAvatar
+                  profile={{ name: newName || '?', icon: newIcon, color: newColor, emoji: undefined }}
+                  size={72}
+                />
+                <input
+                  value={newName}
+                  onChange={e => setNewName(e.target.value)}
+                  placeholder="Name (e.g. Alice)"
+                  autoFocus
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') handleAdd()
+                    if (e.key === 'Escape') setShowAdd(false)
+                  }}
+                  style={{
+                    flex: 1,
+                    fontSize: 16,
+                    background: 'var(--surface-el)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    padding: '12px 14px',
+                    color: 'var(--text-primary)',
+                    outline: 'none',
+                  }}
+                />
               </div>
-              <div>
-                <p className="lt-label" style={{ marginBottom: 8 }}>Icon</p>
-                <IconPicker value={newIcon} onChange={setNewIcon} color={colorHex(newColor)} />
-              </div>
-            </div>
 
-            <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
-              <button
-                className="lt-btn-secondary"
-                onClick={() => { setShowAdd(false); setNewName('') }}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Cancel
-              </button>
-              <button
-                className="lt-btn-primary"
-                onClick={handleAdd}
-                disabled={!newName.trim()}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Create
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div>
+                  <p className="lt-label" style={{ marginBottom: 8 }}>Color</p>
+                  <ColorPicker value={newColor} onChange={setNewColor} />
+                </div>
+                <div>
+                  <p className="lt-label" style={{ marginBottom: 8 }}>Icon</p>
+                  <IconPicker value={newIcon} onChange={setNewIcon} color={colorHex(newColor)} />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
+                <button
+                  className="lt-btn-secondary"
+                  onClick={() => { setShowAdd(false); setNewName('') }}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="lt-btn-primary"
+                  onClick={handleAdd}
+                  disabled={!newName.trim()}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Create
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
       )}
 
       {/* Delete profile confirm */}
       {deleteConfirmId && (() => {
         const p = profiles.find(p => p.id === deleteConfirmId)
         return p ? (
-          <div className="modal-backdrop" role="presentation">
-            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete profile" style={{ width: 340, padding: 28 }}>
-              <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{p.name}"?</h2>
-              <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
-                The profile and its channel assignments will be removed. Channels and videos are not affected.
-              </p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  autoFocus
-                  className="lt-btn-secondary"
-                  onClick={() => setDeleteConfirmId(null)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="lt-btn-destructive"
-                  onClick={() => handleDelete(deleteConfirmId)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Delete
-                </button>
+          <FocusScope>
+            <div className="modal-backdrop" role="presentation">
+              <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete profile" style={{ width: 340, padding: 28 }}>
+                <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{p.name}"?</h2>
+                <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
+                  The profile and its channel assignments will be removed. Channels and videos are not affected.
+                </p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    autoFocus
+                    className="lt-btn-secondary"
+                    onClick={() => setDeleteConfirmId(null)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="lt-btn-destructive"
+                    onClick={() => handleDelete(deleteConfirmId)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Delete
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          </FocusScope>
         ) : null
       })()}
     </div>

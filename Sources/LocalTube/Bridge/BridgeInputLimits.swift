@@ -96,4 +96,21 @@ enum BridgeInputLimits {
     static func isAcceptablePath(_ path: String) -> Bool {
         !path.isEmpty && path.utf8.count <= maxPathBytes && !path.contains("\0")
     }
+
+    /// An OPTIONAL id in a payload (RB-6): "not given" and "given but
+    /// unusable" are different. A handler that turned a malformed id into
+    /// "no id" would widen its scope (every channel instead of one).
+    enum OptionalId: Equatable {
+        /// Key missing or null.
+        case absent
+        case valid(UUID)
+        /// Present, but not a UUID string. The handler must refuse.
+        case invalid
+    }
+
+    static func optionalUUID(_ raw: Any?) -> OptionalId {
+        guard let raw, !(raw is NSNull) else { return .absent }
+        guard let text = raw as? String, let id = UUID(uuidString: text) else { return .invalid }
+        return .valid(id)
+    }
 }

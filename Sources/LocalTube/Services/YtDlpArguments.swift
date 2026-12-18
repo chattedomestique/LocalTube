@@ -5,9 +5,11 @@ import Foundation
 // One pure place that builds every yt-dlp argv the app uses, so the safety
 // properties are unit-testable instead of being re-typed at five call sites:
 //
-//  * `--ignore-config` is always first: a stray ~/.config/yt-dlp/config or
-//    /etc/yt-dlp.conf must not be able to inject `--exec`, `--proxy`,
-//    `--download-archive` or change `-o` (security SEC-05).
+//  * The owner's own yt-dlp configuration (~/.config/yt-dlp/config,
+//    /etc/yt-dlp.conf: cookies, proxy, extractor args) is HONOURED, exactly as
+//    before this release: `--ignore-config` was dropped (UP-1) because a
+//    silently ignored config makes every download fail the bot check. The
+//    explicit `-o` below still wins over a config's output template.
 //  * `--` immediately precedes the single URL operand and the URL is last,
 //    so nothing after it can be parsed as an option (optparse honours `--`).
 //  * Ids and channel references are validated here; a hostile value such as
@@ -58,7 +60,6 @@ enum YtDlpArguments {
     static func download(videoId: String, outputPath: String, quality: DownloadQuality) throws -> [String] {
         let url = try videoURL(videoId: videoId)
         return [
-            "--ignore-config",
             "-f", quality.ytDlpFormat,
             "--merge-output-format", "mp4",
             "--remux-video", "mp4",
@@ -81,7 +82,6 @@ enum YtDlpArguments {
     static func title(videoId: String) throws -> [String] {
         let url = try videoURL(videoId: videoId)
         return [
-            "--ignore-config",
             "--skip-download",
             "--print", "%(title)s",
             "--no-playlist",
@@ -97,7 +97,6 @@ enum YtDlpArguments {
     static func listChannel(channelRef: String, limit: Int? = nil) throws -> [String] {
         let url = try channelURL(channelRef: channelRef)
         var args = [
-            "--ignore-config",
             "--flat-playlist",
             "--print", "%(id)s\t%(title)s\t%(duration)s",
             "--no-warnings",
@@ -113,7 +112,6 @@ enum YtDlpArguments {
     static func thumbnail(videoId: String, outputBase: String) throws -> [String] {
         let url = try videoURL(videoId: videoId)
         return [
-            "--ignore-config",
             "--skip-download",
             "--write-thumbnail",
             "--convert-thumbnails", "jpg",
@@ -130,7 +128,6 @@ enum YtDlpArguments {
     static func banner(channelRef: String) throws -> [String] {
         let url = try channelURL(channelRef: channelRef)
         return [
-            "--ignore-config",
             "--dump-single-json",
             "--flat-playlist",
             "--playlist-items", "1",

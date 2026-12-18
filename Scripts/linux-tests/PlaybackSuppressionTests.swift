@@ -16,7 +16,7 @@ func runPlaybackSuppressionTests() {
         check(s.takeEndOfPlayback() == nil, "nothing to flush")
     }
 
-    suite("PlaybackSuppression: while playing, only the two pass-through events are sent")
+    suite("PlaybackSuppression: while playing, only the pass-through events are sent")
     do {
         var s = PlaybackSuppression()
         s.playbackStarted(videoId: a)
@@ -105,15 +105,31 @@ func runPlaybackSuppressionTests() {
         check(!s.reconcile(playerVisible: false))
     }
 
-    suite("PlaybackSuppression: tracked videos are bounded")
+    suite("PlaybackSuppression: tracked videos are bounded (RE-5: overflow means one full snapshot)")
     do {
+        // Up to the cap every watched video is remembered, in order.
         var s = PlaybackSuppression()
-        let ids = (0..<20).map { _ in UUID() }
+        let ids = (0..<PlaybackSuppression.maxTrackedVideos).map { _ in UUID() }
         for id in ids { s.playbackStarted(videoId: id) }
         s.playbackEnded()
         let end = s.takeEndOfPlayback()
-        checkEqual(end?.refreshVideoIds.count, PlaybackSuppression.maxTrackedVideos)
-        checkEqual(end?.refreshVideoIds ?? [], Array(ids.suffix(PlaybackSuppression.maxTrackedVideos)), "keeps the most recent")
+        checkEqual(end?.fullSnapshot, false)
+        checkEqual(end?.refreshVideoIds ?? [], ids, "all watched videos are refreshed")
+
+        // Beyond the cap a forgotten video would keep a stale resume bar, so
+        // the end-of-playback work is the full snapshot instead.
+        var o = PlaybackSuppression()
+        let many = (0..<(PlaybackSuppression.maxTrackedVideos + 12)).map { _ in UUID() }
+        for id in many { o.playbackStarted(videoId: id) }
+        check(o.playedVideoIds.count <= PlaybackSuppression.maxTrackedVideos, "memory stays bounded")
+        o.playbackEnded()
+        let overflow = o.takeEndOfPlayback()
+        checkEqual(overflow?.fullSnapshot, true, "overflow falls back to a full snapshot")
+        checkEqual(overflow?.refreshVideoIds ?? [UUID()], [], "no partial list when the snapshot covers everything")
+        check(o.takeEndOfPlayback() == nil, "handed out once; the flag does not leak into the next playback")
+        o.playbackStarted(videoId: a)
+        o.playbackEnded()
+        checkEqual(o.takeEndOfPlayback()?.fullSnapshot, false, "the next playback starts clean")
     }
 
     suite("PlaybackSuppression: playback without a video id")

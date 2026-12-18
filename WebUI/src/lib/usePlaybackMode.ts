@@ -20,7 +20,10 @@ import type { AppState } from '../types'
 
 /** The slices of app state that only change through events Swift holds back
  *  while a video plays (everything except `nowPlayingChanged` and
- *  `autoPlaybackModeChanged`, which touches `profiles` and is not listed). */
+ *  `autoPlaybackModeChanged`, which touches `profiles` and is not listed).
+ *  Download progress also rewrites `videos` but is not held back on the JS
+ *  side of the bridge (it waits for an animation frame), so store.ts ignores
+ *  it while `nowPlayingVideoId` is set — keep that guard in step with this. */
 export type PlaybackWitness = Pick<AppState, 'videos' | 'channels' | 'downloadGate' | 'settings'>
 
 type Listener = () => void

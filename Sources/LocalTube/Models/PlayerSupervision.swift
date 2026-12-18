@@ -79,3 +79,68 @@ struct StallRecoveryLimiter: Equatable, Sendable {
         attempts.removeAll()
     }
 }
+
+/// When the playing position may be saved as the resume point (RP-2).
+///
+/// Between `play(video:)` and the moment the item is ready AND positioned at
+/// its start/resume point, `player.currentTime()` is 0 and means nothing: a
+/// save in that window (the child pressed Back before the picture appeared)
+/// would overwrite a 25-minute resume position with 0. The position is only
+/// trustworthy once the player has been `anchored`.
+struct ResumeSavePolicy: Equatable, Sendable {
+    private(set) var isAnchored = false
+
+    init() {}
+
+    /// A new item starts: nothing is trustworthy yet.
+    mutating func reset() {
+        isAnchored = false
+    }
+
+    /// The item is ready and (if it resumes) the seek has landed.
+    mutating func markAnchored() {
+        isAnchored = true
+    }
+
+    /// True when `position` may replace the stored resume point. Never before
+    /// the anchor; never a non-finite or negative position; never within the
+    /// last 2 s of a known duration (the video is finished and its resume
+    /// position is reset instead).
+    func shouldSave(position: Double, duration: Double) -> Bool {
+        guard isAnchored, position.isFinite, position >= 0 else { return false }
+        return duration <= 0 || position < duration - 2
+    }
+}
+
+/// Tells a real playback stall from a pause that came from outside the app
+/// (a media key, an audio-route change; RP-3).
+///
+/// With `automaticallyWaitsToMinimizeStalling == false` a stall leaves the
+/// player `.paused`, and so does someone else pausing it. The stall is the
+/// only one the app may "fix" by calling `play()` again; resuming a video the
+/// parent just paused would fight them. Evidence of a stall is sticky for the
+/// episode (the buffer may have refilled by the time the first nudge is due):
+///   * the item's buffer was empty or unable to keep up when sampled, or
+///   * `AVPlayerItemPlaybackStalled` was posted.
+/// No evidence at the first nudge = an outside pause: follow it.
+struct StallEvidence: Equatable, Sendable {
+    private(set) var isStall = false
+
+    init() {}
+
+    /// A sample of the item's buffer (`isPlaybackBufferEmpty`,
+    /// `isPlaybackLikelyToKeepUp`).
+    mutating func noteBuffer(bufferEmpty: Bool, likelyToKeepUp: Bool) {
+        if bufferEmpty || !likelyToKeepUp { isStall = true }
+    }
+
+    /// `AVPlayerItemPlaybackStalled` for the current item.
+    mutating func noteStalledNotification() {
+        isStall = true
+    }
+
+    /// Playing again, a new item, or a deliberate user action.
+    mutating func reset() {
+        isStall = false
+    }
+}

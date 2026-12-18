@@ -1,12 +1,6 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
-import { useAppStore } from '../store'
-import {
-  countDownloads,
-  describeGate,
-  describeUnknownGate,
-  toneColor,
-} from '../lib/downloadStatus'
-import { useNow } from '../lib/useNow'
+import { useCallback, useRef, useState } from 'react'
+import { toneColor } from '../lib/downloadStatus'
+import { useDownloadDescription } from '../lib/useDownloadDescription'
 import { StatusGlyph } from './DownloadBadge'
 import DownloadsPopover from './DownloadsPopover'
 
@@ -22,17 +16,12 @@ export default function DownloadStatusChip({
   /** Shown as a "Change…" link in the popover footer when provided. */
   onChangeSchedule?: () => void
 }) {
-  const { state } = useAppStore()
-  const { downloadGate: gate, videos } = state
-  const now = useNow()
+  const { desc } = useDownloadDescription()
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
   const chipRef = useRef<HTMLButtonElement>(null)
   const failedRef = useRef<HTMLButtonElement>(null)
   const lastTrigger = useRef<'chip' | 'failed'>('chip')
-
-  const counts = useMemo(() => countDownloads(videos), [videos])
-  const desc = gate ? describeGate(gate, counts, now) : describeUnknownGate(counts)
 
   // Return focus to whichever control opened the popover.
   const close = useCallback(() => {
@@ -43,7 +32,12 @@ export default function DownloadStatusChip({
   // Outside click: just close, never steal focus from what was clicked.
   const dismiss = useCallback(() => setOpen(false), [])
 
-  if (!desc.chip && !desc.failedLabel) return null
+  // The chip disappears when the queue drains. `open` must not outlive it, or
+  // the popover would re-open by itself (and take focus) the next time the
+  // chip comes back.
+  const visible = !!(desc.chip || desc.failedLabel)
+  if (!visible && open) setOpen(false)
+  if (!visible) return null
 
   const toggle = (which: 'chip' | 'failed') => {
     lastTrigger.current = which

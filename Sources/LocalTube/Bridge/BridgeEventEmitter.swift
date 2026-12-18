@@ -8,11 +8,15 @@ import Foundation
 // Mirror any new event in WebUI/src/types.ts (BridgeEvent).
 //
 // Playback suppression (PLAN D13): while the native player is up the WebView
-// is hidden, so everything except `nowPlayingChanged` / `autoPlaybackModeChanged`
-// is held and coalesced into ONE fresh `stateUpdate` (or, if nothing was
-// held, a tiny refresh of the watched videos) when playback ends. The
-// decision logic is the pure `PlaybackSuppression`; this class owns the
-// timers and the WebKit calls.
+// is hidden, so everything except the pass-through events
+// (`PlaybackSuppression.passThroughEvents`: `nowPlayingChanged`,
+// `autoPlaybackModeChanged` and a few one-shot replies) is held and coalesced
+// into ONE fresh `stateUpdate` (or, if nothing was held, a tiny refresh of the
+// watched videos) when playback ends. If the end is noticed through the
+// independent player signal instead of the player's own closing event, the
+// emitter sends `nowPlayingChanged(nil)` itself, exactly once, before that
+// flush. The decision logic is the pure `PlaybackSuppression`; this class
+// owns the timers and the WebKit calls.
 
 @MainActor
 final class BridgeEventEmitter {
@@ -173,6 +177,10 @@ final class BridgeEventEmitter {
             suppression.reconcile(playerVisible: playerVisibleProvider?())
         }
         guard let end = suppression.takeEndOfPlayback() else { return }
+        // The end was noticed by the independent signal, not by the player's
+        // own `nowPlayingChanged(nil)`: tell the page now (once), so it leaves
+        // playback mode even if the snapshot below cannot (RE-3).
+        if end.sendNowPlayingEnd { sendNowPlaying(videoId: nil) }
         guard let appState else {
             heldToasts.removeAll()
             return
@@ -198,6 +206,8 @@ final class BridgeEventEmitter {
 
     /// Push the full app state snapshot to JS. While a video plays the
     /// snapshot is not even assembled: it is owed and sent once afterwards.
+    /// Any snapshot may follow a queue change, so the debounced queue
+    /// activity runs too: keep-awake and the gate counters refresh (RE-1).
     func emitStateUpdate(_ appState: AppState) {
         self.appState = appState
         emitBuilt("stateUpdate") {
@@ -209,6 +219,7 @@ final class BridgeEventEmitter {
             }
             return payload
         }
+        noteQueueActivity()
     }
 
     // MARK: - Download gate + queue counters
@@ -476,10 +487,15 @@ final class BridgeEventEmitter {
         }
         // Always sent (pass-through): bypasses the admission check so the
         // independent player signal cannot veto the very event that starts playback.
+        sendNowPlaying(videoId: videoId)
+        if videoId == nil { scheduleEndOfPlayback() }
+    }
+
+    /// The raw `nowPlayingChanged` event (no gating, no suppression bookkeeping).
+    private func sendNowPlaying(videoId: UUID?) {
         send("nowPlayingChanged", payload: [
             "videoId": videoId?.uuidString as Any,
         ])
-        if videoId == nil { scheduleEndOfPlayback() }
     }
 
     /// The active profile's channel-playback mode changed (from the player

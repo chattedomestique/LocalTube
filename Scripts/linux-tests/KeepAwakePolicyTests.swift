@@ -23,4 +23,15 @@ func runKeepAwakePolicyTests() {
     check(!KeepAwakePolicy.shouldHold(state: .pausedLibraryUnavailable, pending: 5, keepAwakeSetting: true))
     check(!KeepAwakePolicy.shouldHold(state: .pausedDependencies(missing: ["yt-dlp"]), pending: 5, keepAwakeSetting: true))
     check(!KeepAwakePolicy.shouldHold(state: .pausedLowDisk(freeBytes: 1, neededBytes: 5), pending: 5, keepAwakeSetting: true))
+
+    // SC-1 / RE-1 / LC-4: work queued in the afternoon (a manual check, an added
+    // channel) while the gate is merely waiting for the window must hold the
+    // Mac awake the moment it is enqueued, not only once the window opens.
+    suite("KeepAwakePolicy: enqueue while the window is closed holds immediately")
+    let afternoon = DownloadGateState.closedOutsideWindow(opensAt: Date(timeIntervalSince1970: 1_000_000))
+    check(!KeepAwakePolicy.shouldHold(state: afternoon, pending: 0, keepAwakeSetting: true), "empty queue: released")
+    check(KeepAwakePolicy.shouldHold(state: afternoon, pending: 50, keepAwakeSetting: true), "50 videos just queued: held")
+    check(KeepAwakePolicy.shouldHold(state: .closedOutsideWindow(opensAt: nil), pending: 1, keepAwakeSetting: true),
+          "even before the next opening is known")
+    check(KeepAwakePolicy.shouldHold(state: .open(closesAt: nil), pending: 1, keepAwakeSetting: true), "schedule off")
 }

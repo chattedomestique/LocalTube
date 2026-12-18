@@ -1,9 +1,11 @@
 import type { ReactNode } from 'react'
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useMemo } from 'react'
 import { useAppStore } from '../store'
 import type { AppSettings, LibraryScanResult } from '../types'
 import { formatBytes } from '../utils'
 import DownloadStatusCard from '../components/DownloadStatusCard'
+import { reconcileDraft } from '../lib/settingsDraft'
+import { useSettledFor } from '../lib/useSettledFor'
 import {
   MINUTES_PER_DAY,
   formatClock,
@@ -12,6 +14,10 @@ import {
   windowSummary,
   toneColor,
 } from '../lib/downloadStatus'
+
+/** After this long "Scanning…" gives the button back (Swift ignores a second
+ *  scan while one is running, so pressing it again is harmless). */
+const SCAN_STUCK_MS = 3 * 60_000
 
 const QUALITY_OPTIONS = [
   { value: 'best',     label: 'Best Available (up to 1080p)' },
@@ -120,16 +126,30 @@ export default function Settings() {
   const { state, send } = useAppStore()
   const { settings, dependencyStatus, lastScan, isScanning, videos, appVersion } = state
   const [local, setLocal] = useState<EditableSettings>(() => pickEditable(settings))
+  // JSON of the saved values `local` was last seeded from.
+  const savedKey = JSON.stringify(pickEditable(settings))
+  const [seededKey, setSeededKey] = useState(savedKey)
   const [saved, setSaved] = useState(false)
   const [checkingDeps, setCheckingDeps] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
+  // A scan that never reports back must not leave the button dead for good.
+  const scanStuck = useSettledFor(!!isScanning, SCAN_STUCK_MS)
+  const scanning = !!isScanning && !scanStuck
   // Raw text of the free-space field while it is being typed; null = show
   // the committed number.
   const [diskDraft, setDiskDraft] = useState<string | null>(null)
 
-  useEffect(() => {
-    setLocal(pickEditable(settings))
-  }, [settings])
+  // Swift re-sends the whole state on every channel sync, banner fetch and
+  // window open, and each snapshot carries a new `settings` object. Only a
+  // real change of the saved values may touch the form, and never while the
+  // parent has unsaved edits (WU-1).
+  if (savedKey !== seededKey) {
+    setSeededKey(savedKey)
+    if (reconcileDraft(seededKey, savedKey, JSON.stringify(local)) === 'adopt') {
+      setLocal(pickEditable(settings))
+      setDiskDraft(null)
+    }
+  }
 
   const handleSave = () => {
     if (saveBlocked) return
@@ -274,10 +294,10 @@ export default function Settings() {
                 <button
                   className="lt-btn-secondary"
                   onClick={() => send({ type: 'verifyLibrary' })}
-                  disabled={!!isScanning}
+                  disabled={scanning}
                   style={{ padding: '6px 12px', fontSize: 12 }}
                 >
-                  {isScanning ? (
+                  {scanning ? (
                     <>
                       <svg className="spinner" width="13" height="13" viewBox="0 0 13 13" fill="none">
                         <circle cx="6.5" cy="6.5" r="5" stroke="rgba(255,255,255,0.2)" strokeWidth="1.5" />
@@ -309,7 +329,7 @@ export default function Settings() {
             <Divider />
 
             <SettingRow
-              label="Only download at night"
+              label="Only download during set hours"
               description={scheduleOn
                 ? 'Videos download only inside the window below, so playback stays smooth the rest of the day.'
                 : 'Downloads can run at any time, except while a video is playing.'}

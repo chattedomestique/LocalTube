@@ -91,16 +91,19 @@ export function StatusGlyph({
 export default function DownloadBadge({
   video,
   gate,
+  playing,
   onRetry,
   onRemove,
 }: {
   video: Video
   gate: DownloadGateInfo | undefined
+  /** A video is playing right now (the store's `nowPlayingVideoId`). */
+  playing?: boolean
   onRetry?: () => void
   onRemove?: () => void
 }) {
   const now = useNow()
-  const status = itemStatus(video, gate, now)
+  const status = itemStatus(video, gate, now, undefined, playing)
   if (!status) return null
 
   const isError = video.downloadState === 'error'
@@ -122,7 +125,9 @@ export default function DownloadBadge({
   const pct = Math.max(0, Math.min(1, status.progress ?? 0))
 
   return (
-    <div style={overlay} role="status" aria-label={status.detail ? `${status.label}. ${status.detail}` : status.label}>
+    // Not a live region: a grid of 50 queued thumbnails would announce 50
+    // changes at once. The Downloads status card is the one live region.
+    <div style={overlay}>
       <StatusGlyph icon={status.icon} tone={status.tone} size={isError ? 28 : 30} />
       <span style={{ fontSize: 15, fontWeight: 600, color: isError ? '#fca5a5' : 'rgba(255,255,255,0.92)', lineHeight: 1.25 }}>
         {status.label}

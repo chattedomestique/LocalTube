@@ -88,6 +88,12 @@ interface AppStore {
   setOnFolderSelected: (fn: ((path: string) => void) | undefined) => void
   onPINValidated?: (valid: boolean, lockoutSeconds: number) => void
   setOnPINValidated: (fn: ((valid: boolean, lockoutSeconds: number) => void) | undefined) => void
+  /** Where to land after the next successful PIN (e.g. the picker's
+      "Settings" button). Consumed by App when admin mode starts; dropped by
+      PINEntry on cancel. Lives here, not in a callback, because PINEntry owns
+      the `onPINValidated` slot (BA-10). */
+  postPinNav?: NavState
+  setPostPinNav: (nav: NavState | undefined) => void
   toasts: Toast[]
   showToast: (message: string, kind?: ToastKind) => void
   dismissToast: (id: number) => void
@@ -102,6 +108,7 @@ type Action =
   | { kind: 'navigate'; nav: NavState }
   | { kind: 'setOnFolderSelected'; fn: ((path: string) => void) | undefined }
   | { kind: 'setOnPINValidated'; fn: ((valid: boolean, lockoutSeconds: number) => void) | undefined }
+  | { kind: 'setPostPinNav'; nav: NavState | undefined }
   | { kind: 'toast'; toast: Toast }
   | { kind: 'dismissToast'; id: number }
   | { kind: 'clearPendingFolderAnalysis' }
@@ -112,6 +119,7 @@ interface FullState {
   nav: NavState
   onFolderSelected?: (path: string) => void
   onPINValidated?: (valid: boolean, lockoutSeconds: number) => void
+  postPinNav?: NavState
   toasts: Toast[]
   libraryUI: LibraryUIState
 }
@@ -125,7 +133,7 @@ function isStaleProgress(app: AppState, video: Video): boolean {
     && app.downloadGate.kind !== 'open'
 }
 
-function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
+export function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
   switch (event.type) {
     case 'stateUpdate': {
       const updated = { ...app, ...event.payload }
@@ -145,6 +153,11 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
       return updated
     }
     case 'downloadProgress': {
+      // Swift holds everything while a video plays. A tick that was already in
+      // flight must not rebuild `videos`: Playback Mode reads a changed
+      // `videos` as "Swift stopped holding events, playback is over" and
+      // un-hides the page under the player (WU-2 / RE-2).
+      if (app.nowPlayingVideoId !== undefined) return app
       const { videoId, progress } = event.payload
       const videos = { ...app.videos }
       let found = false
@@ -177,6 +190,7 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
     // Batch variant: apply multiple progress updates in a single state change.
     // Reduces 12 dispatches/sec (6 downloads × 2 ticks) to ≤1 per anim frame.
     case 'downloadProgressBatch': {
+      if (app.nowPlayingVideoId !== undefined) return app // see downloadProgress
       const entries = event.payload
       const videos = { ...app.videos }
       let lastVideoId = ''
@@ -484,6 +498,8 @@ function reducer(state: FullState, action: Action): FullState {
       return { ...state, onFolderSelected: action.fn }
     case 'setOnPINValidated':
       return { ...state, onPINValidated: action.fn }
+    case 'setPostPinNav':
+      return { ...state, postPinNav: action.nav }
     case 'toast':
       return { ...state, toasts: [...state.toasts, action.toast].slice(-4) }
     case 'dismissToast':
@@ -539,6 +555,17 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         return
       }
 
+      // A video just started: ticks still waiting for their animation frame
+      // belong to before it. Drop them rather than let them land under the
+      // player (the reducer ignores any that arrive later).
+      if (event.type === 'nowPlayingChanged' && event.payload.videoId) {
+        progressBufferRef.current = {}
+        if (progressRafRef.current !== null) {
+          cancelAnimationFrame(progressRafRef.current)
+          progressRafRef.current = null
+        }
+      }
+
       // Batch download progress events — coalesce into one dispatch per frame
       if (event.type === 'downloadProgress') {
         const { videoId, progress } = event.payload
@@ -590,6 +617,10 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     []
   )
 
+  const setPostPinNav = useCallback((nav: NavState | undefined) => {
+    reducerDispatch({ kind: 'setPostPinNav', nav })
+  }, [])
+
   const showToast = useCallback((message: string, kind: ToastKind = 'info') => {
     reducerDispatch({ kind: 'toast', toast: { id: nextToastId++, message, kind } })
   }, [])
@@ -616,6 +647,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     setOnFolderSelected,
     onPINValidated: fullState.onPINValidated,
     setOnPINValidated,
+    postPinNav: fullState.postPinNav,
+    setPostPinNav,
     toasts: fullState.toasts,
     showToast,
     dismissToast,

@@ -48,11 +48,15 @@ enum ShellError: Error, LocalizedError {
 // Process control (PLAN_2026-12 D2/D3):
 //   • Stopping always means "terminate the whole process TREE" — yt-dlp
 //     spawns ffmpeg for merges and is sometimes a PyInstaller parent+child
-//     pair. `terminateTree` takes ONE `ps -A -o pid=,ppid=` snapshot BEFORE
-//     any signal (children reparent to PID 1 once their parent dies),
-//     SIGTERMs descendants deepest-first, then the root, then SIGKILLs the
-//     stragglers after a grace period. `ps` rather than libproc so the same
-//     code runs (and is tested) on Linux and macOS.
+//     pair. `terminateTrees` takes ONE `ps -A -o pid=,ppid=` snapshot (one
+//     direct /bin/ps spawn, no `sh -c`, hard timeout) for ALL roots BEFORE
+//     any signal (children reparent to PID 1 once their parent dies, so a
+//     snapshot taken after the roots are signalled would miss them),
+//     SIGTERMs the roots, then the descendants deepest-first, then SIGKILLs
+//     the stragglers after a grace period on a background queue. The caller
+//     (often the main thread, AC-1) is blocked for one `ps` run, not several.
+//     `ps` rather than libproc so the same code runs (and is tested) on Linux
+//     and macOS.
 //   • SIGSTOP/SIGCONT "pause" was rejected on purpose (D2): yt-dlp has no
 //     SIGTERM handler and a stopped process cannot act on a pending SIGTERM,
 //     so a quit while stopped leaves orphans; the stopped sockets die
@@ -61,6 +65,10 @@ enum ShellError: Error, LocalizedError {
 //     the `.part`, respawn later.
 //   • `ProcessRegistry` lets an owner (a download item) stop everything it
 //     spawned — helper processes included — with one call, also at app quit.
+//     A process is RESERVED in its registry before it is launched, so a
+//     `terminateAll` that lands between "decided to launch" and "launched"
+//     cannot miss it (it is killed the moment the launch returns). The
+//     optional `shouldLaunch` closure is the last word before `exec`.
 
 enum ShellRunner {
 
@@ -69,26 +77,35 @@ enum ShellRunner {
     static let launchFailedExitCode: Int32 = -1
     /// Exit code reported when the inactivity watchdog stopped the process.
     static let stalledExitCode: Int32 = -2
+    /// Exit code reported when `shouldLaunch` said no: nothing was started.
+    static let notLaunchedExitCode: Int32 = -3
 
     /// Runs a command to completion and returns its trimmed stdout.
     /// Throws on launch failure, non-zero exit, or timeout (the whole process
     /// tree is terminated — SIGTERM, then SIGKILL after a grace period).
     /// Honours Task cancellation (the tree is killed and `CancellationError`
     /// is thrown). A process stopped from outside (registry `terminateAll`)
-    /// throws `ShellError.cancelled`, never a bogus `nonZeroExit`.
+    /// throws `ShellError.cancelled`, never a bogus `nonZeroExit` — whatever
+    /// exit status the tool chose to report for being terminated.
     ///
     /// - Parameters:
-    ///   - registry: if set, the process is registered right after launch
-    ///     and removed on every completion path, so the owner can kill it.
+    ///   - registry: if set, the process is reserved in it before launch,
+    ///     counted as running right after, and removed on every completion
+    ///     path, so the owner can kill it at any moment.
     ///   - background: run at `.background` quality of service (helpers that
     ///     must not compete with playback).
+    ///   - shouldLaunch: evaluated on the spawning thread immediately before
+    ///     the process is launched (pipes already built, process already
+    ///     reserved in `registry`). Returning false throws
+    ///     `ShellError.cancelled` without starting anything.
     static func run(
         _ launchPath: String,
         args: [String],
         environment: [String: String]? = nil,
         timeout: TimeInterval = 120,
         registry: ProcessRegistry? = nil,
-        background: Bool = false
+        background: Bool = false,
+        shouldLaunch: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         guard FileManager.default.isExecutableFile(atPath: launchPath) else {
             throw ShellError.launchFailed("Binary not found or not executable: \(launchPath)")
@@ -158,19 +175,33 @@ enum ShellRunner {
                             cont.resume(throwing: CancellationError())
                             return
                         }
+                        // Reserve BEFORE the last "may I start?" check and the
+                        // launch: whoever flips the owner's state and then calls
+                        // `terminateAll` either finds this process here (and it is
+                        // killed as soon as the launch returns) or ran first, in
+                        // which case `shouldLaunch` already sees the new state.
+                        registry?.reserve(process)
+                        if let shouldLaunch, !shouldLaunch() {
+                            registry?.remove(process)
+                            stdout.fileHandleForReading.readabilityHandler = nil
+                            stderr.fileHandleForReading.readabilityHandler = nil
+                            gate.cancel()
+                            cont.resume(throwing: ShellError.cancelled)
+                            return
+                        }
                         do {
                             try launch(process)
                         } catch {
+                            registry?.remove(process)
                             stdout.fileHandleForReading.readabilityHandler = nil
                             stderr.fileHandleForReading.readabilityHandler = nil
                             gate.cancel()
                             cont.resume(throwing: ShellError.launchFailed(error.localizedDescription))
                             return
                         }
-                        registry?.register(process)
-                        // Exited before we registered it: the termination handler
-                        // already ran its remove(), so drop the stale entry.
-                        if !process.isRunning { registry?.remove(process) }
+                        // A registry kill that arrived while the process was only
+                        // reserved could not signal it: do it now.
+                        if registry?.markLaunched(process) == true { ShellRunner.terminateTree(process) }
                         // Cancel arrived between the check above and run():
                         // onCancel saw a process that was not running yet.
                         if cancelled.isSet { ShellRunner.terminateTree(process) }
@@ -193,6 +224,7 @@ enum ShellRunner {
             ShellRunner.terminateTree(process)
         }
 
+        let killedByRegistry = registry?.consumeTerminationFlag(for: process) ?? false
         if timedOut.isSet {
             throw ShellError.timedOut(Int(timeout))
         }
@@ -205,6 +237,10 @@ enum ShellRunner {
         if status == 0 {
             return outStr.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // Stopped through the registry: a deliberate stop even when the tool
+        // answered the signal with an ordinary non-zero exit (a PyInstaller
+        // bootloader exits 128+15, a wrapper may `exit 1`).
+        if killedByRegistry { throw ShellError.cancelled }
         // Killed by TERM/INT/KILL (registry.terminateAll, pause, quit): that is
         // a deliberate stop, not a failure of the command.
         if process.terminationReason == .uncaughtSignal,
@@ -224,8 +260,12 @@ enum ShellRunner {
     /// `launchFailedExitCode` (previously the completion never fired and
     /// callers awaiting it hung forever).
     ///
-    /// `registry` / `background`: see `run`. The process is registered right
-    /// after launch and removed the moment it exits (also on watchdog stall).
+    /// `registry` / `background` / `shouldLaunch`: see `run`. The process is
+    /// reserved in the registry before launch, counted as running right after,
+    /// and removed the moment it exits (also on watchdog stall). When
+    /// `shouldLaunch` says no, nothing is started and `onCompletion` receives
+    /// `notLaunchedExitCode`. (`shouldLaunch:` sits before the two closures, so
+    /// existing trailing-closure call sites compile unchanged.)
     @discardableResult
     static func stream(
         _ launchPath: String,
@@ -234,6 +274,7 @@ enum ShellRunner {
         inactivityTimeout: TimeInterval? = nil,
         registry: ProcessRegistry? = nil,
         background: Bool = false,
+        shouldLaunch: (@Sendable () -> Bool)? = nil,
         onLine: @escaping @Sendable (String) -> Void,
         onCompletion: @escaping @Sendable (Int32) -> Void
     ) -> Process {
@@ -294,19 +335,29 @@ enum ShellRunner {
             return process
         }
 
+        // Reserve first, then the last "may I start?" check, then launch: see run().
+        registry?.reserve(process)
+        if let shouldLaunch, !shouldLaunch() {
+            registry?.remove(process)
+            stdout.fileHandleForReading.readabilityHandler = nil
+            stderr.fileHandleForReading.readabilityHandler = nil
+            gate.cancel()
+            onCompletion(notLaunchedExitCode)
+            return process
+        }
         do {
             try launch(process)
         } catch {
             AppLogger.error("ShellRunner.stream: launch failed for \(launchPath): \(error.localizedDescription)")
+            registry?.remove(process)
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
             gate.cancel()
             onCompletion(launchFailedExitCode)
             return process
         }
-        registry?.register(process)
-        // Already exited: the termination handler's remove() ran before we registered.
-        if !process.isRunning { registry?.remove(process) }
+        // A registry kill that landed while the process was only reserved.
+        if registry?.markLaunched(process) == true { ShellRunner.terminateTree(process) }
 
         if let inactivityTimeout, inactivityTimeout > 0 {
             let interval = max(1, min(30, inactivityTimeout / 2))
@@ -332,18 +383,38 @@ enum ShellRunner {
 
     /// Kills `root` and every process descended from it. Non-blocking:
     /// SIGTERMs happen before this returns, the SIGKILL pass for survivors
-    /// runs `grace` seconds later on a background queue.
-    ///
-    /// Order matters: the descendant snapshot is taken BEFORE any signal
-    /// (once the parent dies its children reparent to PID 1 and can no longer
-    /// be found), descendants are signalled deepest-first, then the root.
+    /// runs `grace` seconds later on a background queue. See `terminateTrees`.
     static func terminateTree(_ root: Process, grace: TimeInterval = 2) {
-        guard root.isRunning else { return }
-        let pid = root.processIdentifier
-        let tree = descendants(of: pid)
+        terminateTrees(roots: [root], grace: grace)
+    }
+
+    /// Kills several process trees with ONE process-table snapshot (the
+    /// download gate closes with every active item at once — AC-1 budget).
+    /// Returns how many pids were signalled (roots + descendants).
+    ///
+    /// Order matters. The snapshot is taken BEFORE any signal: once a parent
+    /// dies its children reparent to PID 1 and can no longer be found. After
+    /// it, the roots are SIGTERMed first (the downloader stops writing right
+    /// away), then the descendants deepest-first. One SIGKILL pass for every
+    /// survivor follows `grace` seconds later on a background queue. The caller
+    /// blocks for one `/bin/ps` run (hard-capped), nothing else.
+    ///
+    /// If `ps` is unavailable or too slow the roots are still signalled; their
+    /// helpers then only die with them (or by their own exit).
+    @discardableResult
+    static func terminateTrees(roots: [Process], grace: TimeInterval = 2) -> Int {
+        let live = uniqueRunning(roots)
+        guard !live.isEmpty else { return 0 }
+        let rootPids = live.map { $0.processIdentifier }
+        let tree = descendantsOfAll(rootPids)
+        for process in live where process.isRunning { process.terminate() }
         for child in tree.reversed() { kill(child, SIGTERM) }
-        root.terminate()
-        scheduleKill(survivorsOf: tree, root: pid, rootIsRunning: { root.isRunning && isProcessAlive(pid) }, after: grace)
+        scheduleKill(
+            survivorsOf: tree,
+            roots: zip(live, rootPids).map { KillTarget(pid: $1, process: $0) },
+            after: grace
+        )
+        return rootPids.count + tree.count
     }
 
     /// Same as `terminateTree(_:)` for a pid we do not own a `Process` for
@@ -353,7 +424,7 @@ enum ShellRunner {
         let tree = descendants(of: pid)
         for child in tree.reversed() { kill(child, SIGTERM) }
         kill(pid, SIGTERM)
-        scheduleKill(survivorsOf: tree, root: pid, rootIsRunning: { isProcessAlive(pid) }, after: grace)
+        scheduleKill(survivorsOf: tree, roots: [KillTarget(pid: pid, process: nil)], after: grace)
     }
 
     /// Synchronous variant for launch/quit: SIGTERM the tree, wait up to
@@ -368,6 +439,37 @@ enum ShellRunner {
         killSurvivors(all)
         waitUntilDead(all, timeout: 0.3)
         return all.count
+    }
+
+    /// Quit-time variant of `terminateTrees`: one snapshot, SIGTERM everything,
+    /// block up to `timeout` for all of it to exit, SIGKILL the survivors, give
+    /// the kernel a moment to finish. A deferred SIGKILL would never run at quit.
+    /// Returns how many pids were signalled.
+    @discardableResult
+    static func terminateTreesAndWait(roots: [Process], timeout: TimeInterval = 1.5) -> Int {
+        let live = uniqueRunning(roots)
+        guard !live.isEmpty else { return 0 }
+        let rootPids = live.map { $0.processIdentifier }
+        let tree = descendantsOfAll(rootPids)
+        for process in live where process.isRunning { process.terminate() }
+        for child in tree.reversed() { kill(child, SIGTERM) }
+
+        // A root counts as gone as soon as EITHER Foundation or the kernel
+        // (zombie-aware) says so; Process.isRunning can lag on Linux.
+        func anyAlive() -> Bool {
+            live.enumerated().contains { $0.element.isRunning && isProcessAlive(rootPids[$0.offset]) }
+                || tree.contains(where: { isProcessAlive($0) })
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while anyAlive() && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        for pid in tree where isProcessAlive(pid) { kill(pid, SIGKILL) }
+        for (index, process) in live.enumerated() where process.isRunning && isProcessAlive(rootPids[index]) {
+            kill(rootPids[index], SIGKILL)
+        }
+        // SIGKILL cannot be ignored; just let the kernel finish tearing down.
+        let settle = Date().addingTimeInterval(0.3)
+        while anyAlive() && Date() < settle { Thread.sleep(forTimeInterval: 0.02) }
+        return rootPids.count + tree.count
     }
 
     /// All transitive children of `pid`, parents before their children
@@ -396,6 +498,31 @@ enum ShellRunner {
                 }
             }
             frontier = next
+        }
+        return result
+    }
+
+    /// Descendants of every pid in `roots` from ONE snapshot, de-duplicated,
+    /// roots excluded. Empty when the snapshot is unavailable.
+    private static func descendantsOfAll(_ roots: [pid_t]) -> [pid_t] {
+        guard let table = processTableSnapshot() else {
+            AppLogger.error("ShellRunner: process table unavailable — helpers of \(roots.count) process(es) are not signalled")
+            return []
+        }
+        var seen = Set(roots)
+        var tree: [pid_t] = []
+        for root in roots {
+            for pid in descendants(of: root, in: table) where seen.insert(pid).inserted { tree.append(pid) }
+        }
+        return tree
+    }
+
+    private static func uniqueRunning(_ processes: [Process]) -> [Process] {
+        var seen = Set<ObjectIdentifier>()
+        var seenPids = Set<pid_t>()
+        var result: [Process] = []
+        for process in processes where process.isRunning && seen.insert(ObjectIdentifier(process)).inserted {
+            if seenPids.insert(process.processIdentifier).inserted { result.append(process) }
         }
         return result
     }
@@ -462,17 +589,24 @@ enum ShellRunner {
 
     // MARK: - Process tree internals
 
+    /// A root to escalate to SIGKILL: the `Process` (when we own one) guards
+    /// against a recycled pid, `isProcessAlive` against a zombie.
+    private struct KillTarget: @unchecked Sendable {
+        let pid: pid_t
+        let process: Process?
+        var isLive: Bool { (process?.isRunning ?? true) && isProcessAlive(pid) }
+    }
+
     private static func scheduleKill(
         survivorsOf tree: [pid_t],
-        root: pid_t,
-        rootIsRunning: @escaping @Sendable () -> Bool,
+        roots: [KillTarget],
         after grace: TimeInterval
     ) {
         // Only pids from the pre-signal snapshot are ever escalated: a pid that
         // was never part of the tree could belong to an unrelated process by now.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, grace)) {
             for pid in tree where isProcessAlive(pid) { kill(pid, SIGKILL) }
-            if rootIsRunning() { kill(root, SIGKILL) }
+            for root in roots where root.isLive { kill(root.pid, SIGKILL) }
         }
     }
 
@@ -489,18 +623,67 @@ enum ShellRunner {
         }
     }
 
+    /// Number of process-table snapshots taken so far (tests assert that the
+    /// kill path costs ONE per call, however many roots it kills).
+    static var processTableSnapshotCount: Int { snapshotCounter.get() }
+    private static let snapshotCounter = AtomicValue<Int>(0)
+
     /// `ps -A -o pid=,ppid=` parsed into parent → children, or nil if `ps`
-    /// could not run.
-    private static func processTableSnapshot() -> [pid_t: [pid_t]]? {
+    /// could not run (or took longer than the hard cap, 0.25 s). One direct
+    /// `/bin/ps` spawn: no `sh -c`, no exit-status wait.
+    static func processTableSnapshot() -> [pid_t: [pid_t]]? {
+        snapshotCounter.update { $0 += 1 }
         guard let ps = systemPS(),
-              let result = captureSync("LC_ALL=C \(ps) -A -o pid=,ppid=") else { return nil }
-        guard result.succeeded else { return nil }
-        return parseProcessTable(result.output)
+              let text = captureDirect(ps, arguments: ["-A", "-o", "pid=,ppid="], timeout: 0.25) else { return nil }
+        let table = parseProcessTable(text)
+        return table.isEmpty ? nil : table
     }
 
     /// Path of `ps` (macOS: /bin/ps, most Linux: /bin/ps or /usr/bin/ps).
     static func systemPS() -> String? {
         ["/bin/ps", "/usr/bin/ps"].first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    /// Runs a trusted executable directly (no shell) and returns its stdout,
+    /// or nil if it could not be launched or did not finish within `timeout`
+    /// (it is then killed). Launched with `LC_ALL=C`/`LANG=C` so `ps` output
+    /// is locale-independent, stdin and stderr on /dev/null.
+    ///
+    /// The pipe is read on a short-lived thread so the wait has a hard cap and
+    /// a wedged child can never freeze the caller (this runs on the main
+    /// thread when the player opens). The exit status is not consulted: the
+    /// callers (`ps` snapshots / `ps -p` lookups) treat empty output as "no
+    /// answer", and Foundation reaps the child by itself.
+    static func captureDirect(_ executable: String, arguments: [String], timeout: TimeInterval = 0.5) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        do { try launch(process) } catch { return nil }
+
+        // The child holds the only write end we did not close ourselves.
+        try? pipe.fileHandleForWriting.close()
+        let reader = pipe.fileHandleForReading
+        let collected = AtomicValue<Data>(Data())
+        let finished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            collected.set(reader.readDataToEndOfFile())
+            finished.signal()
+        }
+        if finished.wait(timeout: .now() + max(0.05, timeout)) == .timedOut {
+            // Closes the pipe, which also releases the reader thread.
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            return nil
+        }
+        return String(decoding: collected.get(), as: UTF8.self)
     }
 
     /// Runs a trusted, fixed shell command line synchronously and returns its
@@ -515,7 +698,10 @@ enum ShellRunner {
     /// is only read once Foundation reports the process as not running (reading
     /// it earlier raises on macOS). If the exit notification is lost or slow we
     /// fall back to "succeeded iff it printed something", which is all the
-    /// callers (a `ps` snapshot / `ps -p` lookup) need.
+    /// callers need.
+    ///
+    /// Not used on the kill path any more (it costs an extra `sh` spawn and has
+    /// no hard timeout): prefer `captureDirect`.
     static func captureSync(_ command: String) -> (output: String, succeeded: Bool)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -553,16 +739,38 @@ enum ShellRunner {
         return path
     }
 
+    /// Resolved binary paths, per name. Positive results only: a missing tool
+    /// is looked up again next time so an install is noticed at once.
+    private static let binaryCache = BinaryPathCache()
+
+    /// Forgets every cached `resolveBinary` result. Call after installing or
+    /// upgrading a tool (DependencyService) so the next lookup sees the new path.
+    static func clearBinaryCache() {
+        binaryCache.clear()
+    }
+
     /// Resolves a binary by preferring `which` (honors $PATH, MacPorts, nix,
     /// custom Homebrew prefixes), then falling back to the supplied candidate
     /// list. Returns `name` unchanged as a last resort so callers still get a
     /// usable string for error reporting via the launch validation in run().
+    ///
+    /// Successful lookups are cached per `name` (and re-validated with one
+    /// `stat` on every hit), so the spawn sites that run just after a
+    /// "may I start?" check do not first pay a `which` round trip — a window in
+    /// which a kid could press play (GB-8). A cached path that is no longer
+    /// executable is dropped and resolved again.
     static func resolveBinary(_ name: String, fallbacks: [String]) async -> String {
+        if let cached = binaryCache.get(name) {
+            if FileManager.default.isExecutableFile(atPath: cached) { return cached }
+            binaryCache.remove(name)
+        }
         if let resolved = await which(name),
            FileManager.default.isExecutableFile(atPath: resolved) {
+            binaryCache.set(name, resolved)
             return resolved
         }
         if let candidate = fallbacks.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            binaryCache.set(name, candidate)
             return candidate
         }
         return name
@@ -610,51 +818,185 @@ enum ShellRunner {
 // has spawned and not yet seen exit. Lets "pause", "cancel", "delete" and app
 // quit stop everything — including title-fetch / ffprobe / thumbnail helpers
 // that used to be invisible — with a single call.
+//
+// A process is RESERVED before it is launched (`reserve`) and marked launched
+// right after (`markLaunched`). A `terminateAll` in between cannot signal a
+// process that does not exist yet, so it flags the reservation instead and
+// `markLaunched` tells the spawner to kill the new process at once: no kill
+// request can slip through the gap between "decided to start" and "started".
 
 final class ProcessRegistry: @unchecked Sendable {
+
+    /// Class-B helpers (PLAN §4.6: channel listing, banner art, channel
+    /// resolver, thumbnail regeneration, adoption probes). They may run at any
+    /// hour, but must not run while someone watches: the download gate calls
+    /// `ProcessRegistry.maintenance.terminateAll()` when the player opens and
+    /// at quit. Spawn sites pass it as `registry:`; a helper stopped that way
+    /// surfaces as `ShellError.cancelled`, never as a failure or an empty
+    /// result. Its pids are also recorded in `ActiveProcessStore.shared`, so
+    /// the launch reaper can stop helpers a crash left behind.
+    static let maintenance = ProcessRegistry(tracking: ActiveProcessStore.shared)
+
+    private final class Entry {
+        let process: Process
+        /// False while only reserved (not launched yet).
+        var launched: Bool
+        /// A `terminateAll` arrived while the process was only reserved.
+        var killRequested = false
+        /// Pid recorded in `store` (set once launched).
+        var trackedPid: pid_t?
+        init(process: Process, launched: Bool) {
+            self.process = process
+            self.launched = launched
+        }
+    }
+
     private let lock = NSLock()
-    private var processes: [ObjectIdentifier: Process] = [:]
+    private var entries: [ObjectIdentifier: Entry] = [:]
+    /// Processes a `terminateAll` signalled (or flagged). `run()` consumes its
+    /// own flag after the exit to report `.cancelled`; `reserve`/`register`
+    /// reset it, so a recycled object address can never inherit a stale one.
+    private var terminated: Set<ObjectIdentifier> = []
+    private let store: ActiveProcessStore?
 
-    init() {}
+    init() { store = nil }
 
+    /// A registry that also records every running process in `store`
+    /// (`outputPath` is empty: these are not file writers).
+    init(tracking store: ActiveProcessStore?) { self.store = store }
+
+    /// Registers an ALREADY LAUNCHED process.
     func register(_ process: Process) {
+        let id = ObjectIdentifier(process)
         lock.lock()
-        processes[ObjectIdentifier(process)] = process
+        terminated.remove(id)
+        if let entry = entries[id] {
+            entry.launched = true
+        } else {
+            entries[id] = Entry(process: process, launched: true)
+        }
         lock.unlock()
+        track(process)
+    }
+
+    /// Registers a process that is about to be launched (see header).
+    func reserve(_ process: Process) {
+        let id = ObjectIdentifier(process)
+        lock.lock()
+        terminated.remove(id)
+        entries[id] = Entry(process: process, launched: false)
+        lock.unlock()
+    }
+
+    /// Call right after the launch succeeded. Returns true when a
+    /// `terminateAll` ran while the process was only reserved: the caller must
+    /// kill it now (`ShellRunner.terminateTree`). False when the process has
+    /// already exited and been removed.
+    func markLaunched(_ process: Process) -> Bool {
+        lock.lock()
+        guard let entry = entries[ObjectIdentifier(process)] else {
+            lock.unlock()
+            return false
+        }
+        entry.launched = true
+        let mustKill = entry.killRequested
+        entry.killRequested = false
+        lock.unlock()
+        track(process)
+        return mustKill
     }
 
     func remove(_ process: Process) {
         lock.lock()
-        processes[ObjectIdentifier(process)] = nil
+        let entry = entries.removeValue(forKey: ObjectIdentifier(process))
+        let pid = entry?.trackedPid
         lock.unlock()
+        if let pid { store?.remove(pid: pid) }
     }
 
-    var isEmpty: Bool { lock.lock(); defer { lock.unlock() }; return processes.isEmpty }
-    var count: Int { lock.lock(); defer { lock.unlock() }; return processes.count }
+    /// True once if a `terminateAll` stopped (or flagged) `process`; clears the flag.
+    func consumeTerminationFlag(for process: Process) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return terminated.remove(ObjectIdentifier(process)) != nil
+    }
+
+    /// Processes that are launched. A reservation not yet launched is not
+    /// counted (it has no pid), so this still means "running or about to exit".
+    var isEmpty: Bool { count == 0 }
+    var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return entries.values.filter { $0.launched }.count
+    }
 
     /// Pids of the registered root processes (for diagnostics / persistence).
     var pids: [pid_t] {
-        lock.lock(); defer { lock.unlock() }
-        return processes.values.filter { $0.isRunning }.map { $0.processIdentifier }
+        // `Process` properties are read outside the lock: the termination
+        // handler (which takes the lock in `remove`) may run while Foundation
+        // holds its own, and the two must never be taken in opposite orders.
+        lock.lock()
+        let launched = entries.values.filter { $0.launched }.map { $0.process }
+        lock.unlock()
+        return launched.filter { $0.isRunning }.map { $0.processIdentifier }
     }
 
-    private func snapshot() -> [Process] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(processes.values)
+    /// Records a launched process in the store once (callers hold no lock).
+    private func track(_ process: Process) {
+        guard let store else { return }
+        let pid = process.processIdentifier
+        lock.lock()
+        guard let entry = entries[ObjectIdentifier(process)], entry.trackedPid == nil else {
+            lock.unlock()
+            return
+        }
+        entry.trackedPid = pid
+        lock.unlock()
+        store.track(process, outputPath: "")
     }
 
-    /// Signals the whole tree of every registered process (SIGTERM
-    /// descendants-first, then the root; SIGKILL for anything still alive
-    /// after `grace`). Non-blocking, safe to call repeatedly and from the
-    /// main thread. Returns how many pids were signalled (roots + descendants).
+    /// Flags every reservation for `markLaunched` and returns the launched
+    /// processes that are still running, all marked as terminated. (Process
+    /// state is read outside the lock, see `pids`.)
+    private func claimForTermination() -> [Process] {
+        lock.lock()
+        var launched: [(id: ObjectIdentifier, process: Process)] = []
+        for (id, entry) in entries {
+            if entry.launched {
+                launched.append((id, entry.process))
+            } else {
+                entry.killRequested = true
+                terminated.insert(id)
+            }
+        }
+        lock.unlock()
+
+        let running = launched.filter { $0.process.isRunning }
+        if !running.isEmpty {
+            lock.lock()
+            for item in running { terminated.insert(item.id) }
+            lock.unlock()
+        }
+        return running.map { $0.process }
+    }
+
+    /// Signals the whole tree of every registered process (roots first, then
+    /// descendants deepest-first; SIGKILL for anything still alive after
+    /// `grace`). Non-blocking apart from ONE process-table snapshot, safe to
+    /// call repeatedly and from the main thread. A process that is only
+    /// reserved (about to launch) is killed the moment its launch returns.
+    /// Returns how many pids were signalled (roots + descendants).
     @discardableResult
     func terminateAll(grace: TimeInterval = 2) -> Int {
-        var signalled = 0
-        for process in snapshot() where process.isRunning {
-            signalled += 1 + ShellRunner.descendants(of: process.processIdentifier).count
-            ShellRunner.terminateTree(process, grace: grace)
-        }
-        return signalled
+        ProcessRegistry.terminateAll([self], grace: grace)
+    }
+
+    /// `terminateAll` for several registries at once with ONE process-table
+    /// snapshot for all of them — what the gate should call when the player
+    /// opens with several active items (AC-1 kill budget).
+    @discardableResult
+    static func terminateAll(_ registries: [ProcessRegistry], grace: TimeInterval = 2) -> Int {
+        var roots: [Process] = []
+        for registry in registries { roots += registry.claimForTermination() }
+        return ShellRunner.terminateTrees(roots: roots, grace: grace)
     }
 
     /// For app quit, where a deferred SIGKILL would never run: SIGTERM every
@@ -662,27 +1004,16 @@ final class ProcessRegistry: @unchecked Sendable {
     /// survivors. Returns how many pids were signalled.
     @discardableResult
     func terminateAllAndWait(timeout: TimeInterval = 1.5) -> Int {
-        let roots = snapshot().filter { $0.isRunning }
-        var trees: [(root: Process, descendants: [pid_t])] = []
-        for process in roots {
-            let tree = ShellRunner.descendants(of: process.processIdentifier)
-            for child in tree.reversed() { kill(child, SIGTERM) }
-            process.terminate()
-            trees.append((process, tree))
-        }
-        func anyAlive() -> Bool {
-            trees.contains { $0.root.isRunning || $0.descendants.contains(where: { ShellRunner.isProcessAlive($0) }) }
-        }
-        let deadline = Date().addingTimeInterval(max(0, timeout))
-        while anyAlive() && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        for tree in trees {
-            for pid in tree.descendants where ShellRunner.isProcessAlive(pid) { kill(pid, SIGKILL) }
-            if tree.root.isRunning { kill(tree.root.processIdentifier, SIGKILL) }
-        }
-        // SIGKILL cannot be ignored; just let the kernel finish tearing down.
-        let settle = Date().addingTimeInterval(0.3)
-        while anyAlive() && Date() < settle { Thread.sleep(forTimeInterval: 0.02) }
-        return trees.reduce(0) { $0 + 1 + $1.descendants.count }
+        ProcessRegistry.terminateAllAndWait([self], timeout: timeout)
+    }
+
+    /// `terminateAllAndWait` for several registries with ONE process-table
+    /// snapshot and one shared wait (app quit with several active items).
+    @discardableResult
+    static func terminateAllAndWait(_ registries: [ProcessRegistry], timeout: TimeInterval = 1.5) -> Int {
+        var roots: [Process] = []
+        for registry in registries { roots += registry.claimForTermination() }
+        return ShellRunner.terminateTreesAndWait(roots: roots, timeout: timeout)
     }
 }
 
@@ -706,6 +1037,17 @@ private final class AtomicValue<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
     func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
     func set(_ newValue: T) { lock.lock(); value = newValue; lock.unlock() }
+    func update(_ change: (inout T) -> Void) { lock.lock(); change(&value); lock.unlock() }
+}
+
+/// Name → resolved binary path, lock-protected (see `resolveBinary`).
+private final class BinaryPathCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String: String] = [:]
+    func get(_ name: String) -> String? { lock.lock(); defer { lock.unlock() }; return paths[name] }
+    func set(_ name: String, _ path: String) { lock.lock(); paths[name] = path; lock.unlock() }
+    func remove(_ name: String) { lock.lock(); paths[name] = nil; lock.unlock() }
+    func clear() { lock.lock(); paths.removeAll(); lock.unlock() }
 }
 
 /// Fires `onComplete` exactly once, after `signal()` has been called

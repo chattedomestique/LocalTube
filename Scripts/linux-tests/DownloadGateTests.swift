@@ -61,6 +61,10 @@ func runDownloadGateTests() {
         scheduleDisabled()
         timerLifecycle()
         payloadAndDescribe()
+        windowEdgeIsIndependentOfHolds()
+        lowDiskHysteresis()
+        playerAppearedAlwaysReachesTheEngine()
+        heartbeatHook()
     }
 }
 
@@ -180,7 +184,10 @@ private func watchingBeatsWindow() {
     check(!g.isWatching)
     checkEqual(probe.value.opened, opensBefore, "resume after watching is not a window opening")
 
-    // Watching at the moment the window opens: nothing starts, then no onWindowOpened either.
+    // Watching at the moment the window opens: nothing starts, but the window
+    // DID open, so the nightly check is signalled (LC-2: it used to be lost
+    // because the verdict never went closed -> open). It is signalled once, at
+    // the edge; the end of the pause is not a second opening.
     let clock2 = GateClock(at(22, 55))
     let probe2 = ProbeBox()
     let g2 = makeGate(clock2, probe: probe2)
@@ -190,12 +197,12 @@ private func watchingBeatsWindow() {
     g2.reevaluate(reason: "tick")
     checkEqual(g2.state, .pausedWatching)
     check(g2.nextWindowOpen != nil, "next window still reported while watching")
-    checkEqual(probe2.value.opened, 0)
+    checkEqual(probe2.value.opened, 1, "the window opened under the player: the nightly check is signalled")
     g2.playerDidDisappear()
     clock2.advance(120)
     g2.reevaluate(reason: "tick")
     check(g2.state.allowsDownloads)
-    checkEqual(probe2.value.opened, 0, "pausedWatching -> open is not a window opening")
+    checkEqual(probe2.value.opened, 1, "pausedWatching -> open is not a second window opening")
 }
 
 @MainActor
@@ -432,4 +439,194 @@ private func payloadAndDescribe() {
     checkEqual(DownloadGate.describe(.pausedWatching).reason, "Paused while a video is playing")
     checkEqual(DownloadGate.describe(.pausedLibraryUnavailable).reason, "Library folder not found")
     checkEqual(DownloadGate.describe(.pausedDependencies(missing: ["a", "b"])).reason, "Missing tools: a, b")
+}
+
+// MARK: - P2 fixes: window edge, hysteresis, stale-verdict kill, heartbeat
+
+@MainActor
+private func windowEdgeIsIndependentOfHolds() {
+    suite("Gate: onWindowOpened is the SCHEDULE edge, whatever else holds the gate (LC-2, GB-2, RA-3)")
+    // Every hold that can be in force at 23:00 still reports the opening once.
+    let holds: [(String, (DownloadGate) -> Void)] = [
+        ("library unavailable", { $0.setLibraryAvailable(false) }),
+        ("dependencies missing", { $0.setDependencies(.missing(["yt-dlp"])) }),
+        ("low disk", { $0.setFreeBytes(1 * GB) }),
+        ("watching", { $0.playerDidAppear() }),
+    ]
+    for (name, hold) in holds {
+        let clock = GateClock(at(22, 30))
+        let probe = ProbeBox()
+        let g = makeGate(clock, probe: probe)
+        g.configure(settings: AppSettings())
+        hold(g)
+        clock.now = at(23, 0)
+        g.reevaluate(reason: "tick")
+        check(!g.state.allowsDownloads, "\(name): still held at 23:00")
+        checkEqual(probe.value.opened, 1, "\(name): the opening is reported")
+        clock.now = at(23, 30)
+        g.reevaluate(reason: "tick")
+        checkEqual(probe.value.opened, 1, "\(name): not reported twice")
+    }
+
+    // A window that closes and reopens reports each opening.
+    let clock = GateClock(at(12, 0))
+    let probe = ProbeBox()
+    let g = makeGate(clock, probe: probe)
+    g.configure(settings: AppSettings())
+    for day in 15...17 {
+        clock.now = at(23, 0, day: day)
+        g.reevaluate(reason: "tick")
+        clock.now = at(4, 0, day: day + 1)
+        g.reevaluate(reason: "tick")
+    }
+    checkEqual(probe.value.opened, 3, "one per night")
+
+    suite("Gate: the first configure and a disabled schedule never report an opening")
+    let c2 = GateClock(at(23, 30))
+    let p2 = ProbeBox()
+    let g2 = makeGate(c2, probe: p2)
+    g2.configure(settings: AppSettings())          // already inside the window
+    checkEqual(p2.value.opened, 0)
+    var off = AppSettings()
+    off.downloadScheduleEnabled = false
+    let c3 = GateClock(at(12, 0))
+    let p3 = ProbeBox()
+    let g3 = makeGate(c3, probe: p3)
+    g3.configure(settings: off)
+    for _ in 0..<40 {                              // five days in 3-hour steps
+        c3.advance(3600 * 3)
+        g3.reevaluate(reason: "tick")
+    }
+    checkEqual(p3.value.opened, 0, "no schedule: the staleness catch-up is what keeps checking")
+
+    suite("Gate: sleeping through the whole window leaves no edge (the catch-up covers it)")
+    let c4 = GateClock(at(21, 0))
+    let p4 = ProbeBox()
+    let g4 = makeGate(c4, probe: p4)
+    g4.configure(settings: AppSettings())
+    c4.now = at(7, 0, day: 16)           // woke after the window closed
+    g4.reevaluate(reason: "wake")
+    checkEqual(p4.value.opened, 0)
+    c4.now = at(2, 0, day: 17)           // but a wake INSIDE the next window does report it
+    g4.reevaluate(reason: "wake")
+    checkEqual(p4.value.opened, 1)
+
+    suite("Gate: re-configuring so the window is open now counts as an opening")
+    let c5 = GateClock(at(12, 0))
+    let p5 = ProbeBox()
+    let g5 = makeGate(c5, probe: p5)
+    g5.configure(settings: AppSettings())
+    var all = AppSettings()
+    all.downloadWindowStartMinute = 11 * 60
+    all.downloadWindowEndMinute = 13 * 60
+    g5.configure(settings: all)
+    checkEqual(p5.value.opened, 1)
+}
+
+@MainActor
+private func lowDiskHysteresis() {
+    suite("Gate: low-disk hold enters below the floor and leaves only at floor + 1 GiB")
+    let clock = GateClock(at(23, 30))
+    let probe = ProbeBox()
+    let g = makeGate(clock, probe: probe)
+    g.configure(settings: AppSettings())           // floor 5 GB
+
+    g.setFreeBytes(5 * GB)
+    check(g.state.allowsDownloads, "exactly at the floor is fine")
+    g.setFreeBytes(5 * GB - 1)
+    checkEqual(g.state, .pausedLowDisk(freeBytes: 5 * GB - 1, neededBytes: 5 * GB))
+    let changes = probe.value.changes.count
+
+    // Back above the floor but inside the band: still held, and the number
+    // the parent sees is the release threshold, not the floor already met.
+    g.setFreeBytes(5 * GB + GB / 2)
+    checkEqual(g.state, .pausedLowDisk(freeBytes: 5 * GB + GB / 2, neededBytes: 6 * GB))
+    g.setFreeBytes(6 * GB - 1)
+    if case .pausedLowDisk = g.state {} else { check(false, "one byte short of floor + 1 GiB is still held") }
+    g.setFreeBytes(6 * GB)
+    check(g.state.allowsDownloads, "floor + 1 GiB releases")
+    check(probe.value.changes.count > changes)
+
+    // Once released, the band no longer holds: no flapping the other way.
+    g.setFreeBytes(5 * GB + GB / 2)
+    check(g.state.allowsDownloads, "released: 5.5 GB is fine until it drops below 5 GB again")
+    g.setFreeBytes(4 * GB)
+    if case .pausedLowDisk = g.state {} else { check(false, "below the floor holds again") }
+
+    suite("Gate: the latch survives another hold in between and unknown space clears it")
+    let c2 = GateClock(at(23, 30))
+    let g2 = makeGate(c2, probe: ProbeBox())
+    g2.configure(settings: AppSettings())
+    g2.setFreeBytes(4 * GB)
+    g2.playerDidAppear()
+    g2.setFreeBytes(5 * GB + GB / 2)               // sampled while watching: inside the band
+    g2.playerDidDisappear()
+    c2.advance(121)
+    g2.reevaluate(reason: "tick")
+    if case .pausedLowDisk = g2.state {} else { check(false, "watching must not forget the latch: \(g2.state)") }
+    g2.setFreeBytes(nil)
+    check(g2.state.allowsDownloads, "unknown free space never blocks")
+    g2.setFreeBytes(5 * GB + GB / 2)
+    check(g2.state.allowsDownloads, "and the latch was cleared")
+
+    suite("Gate: raising the floor re-evaluates with the latch")
+    let c3 = GateClock(at(23, 30))
+    let g3 = makeGate(c3, probe: ProbeBox())
+    g3.configure(settings: AppSettings())
+    g3.setFreeBytes(7 * GB)
+    check(g3.state.allowsDownloads)
+    var s = AppSettings()
+    s.minFreeDiskGB = 10
+    g3.configure(settings: s)
+    checkEqual(g3.state, .pausedLowDisk(freeBytes: 7 * GB, neededBytes: 10 * GB))
+    g3.setFreeBytes(10 * GB + GB / 2)
+    checkEqual(g3.state, .pausedLowDisk(freeBytes: 10 * GB + GB / 2, neededBytes: 11 * GB))
+    g3.setFreeBytes(11 * GB)
+    check(g3.state.allowsDownloads)
+}
+
+@MainActor
+private func playerAppearedAlwaysReachesTheEngine() {
+    suite("Gate: onPlayerAppeared fires when the verdict did not change (SC-11)")
+    let clock = GateClock(at(23, 30))
+    let probe = ProbeBox()
+    let g = makeGate(clock, probe: probe)
+    var appeared = 0
+    g.onPlayerAppeared = { appeared += 1 }
+    g.configure(settings: AppSettings())
+
+    g.playerDidAppear()
+    checkEqual(g.state, .pausedWatching)
+    checkEqual(appeared, 0, "the verdict changed: onStateChange already reached the engine")
+
+    g.playerDidDisappear()
+    clock.advance(121)                                // grace over, but NO tick has run: state is stale
+    checkEqual(g.state, .pausedWatching, "published verdict lags")
+    check(g.evaluateNow().allowsDownloads, "while the authoritative read says open (a download may start now)")
+    let changes = probe.value.changes.count
+    g.playerDidAppear()                               // the child presses play again
+    checkEqual(probe.value.changes.count, changes, "no verdict change is published...")
+    checkEqual(appeared, 1, "...but the engine is still told")
+    g.playerDidAppear()
+    checkEqual(appeared, 2, "every press reaches the engine")
+}
+
+@MainActor
+private func heartbeatHook() {
+    suite("Gate: tick = re-evaluate + heartbeat hook")
+    let clock = GateClock(at(12, 0))
+    let probe = ProbeBox()
+    let g = makeGate(clock, probe: probe)
+    var beats = 0
+    g.onHeartbeat = { beats += 1 }
+    g.configure(settings: AppSettings())
+    checkEqual(beats, 0)
+    clock.now = at(23, 0)
+    g.tick()
+    checkEqual(beats, 1)
+    check(g.state.allowsDownloads, "tick re-evaluates first")
+    checkEqual(probe.value.opened, 1)
+    g.tick()
+    checkEqual(beats, 2)
+    checkEqual(g.now, clock.now, "the gate exposes its injected clock")
 }

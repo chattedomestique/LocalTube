@@ -13,7 +13,11 @@ struct DownloadQueuePanel: View {
                     .foregroundStyle(Color.ltText)
                 Spacer()
                 Button("Cancel All") {
-                    appState.downloadService.suspendAll(reason: "queue panel")
+                    // Cancel each live entry (a pause-all would only hold
+                    // every start until relaunch and cancel nothing).
+                    for item in appState.downloadQueue where item.state == .waiting || item.state == .active {
+                        appState.downloadService.cancelDownload(itemId: item.id)
+                    }
                 }
                 .font(.system(size: 14, design: .rounded))
                 .foregroundStyle(Color.ltDestructive)

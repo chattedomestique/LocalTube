@@ -6,7 +6,8 @@ func runYtDlpArgumentsTests() {
     let out = "/Volumes/Library/chan/videos/dQw4w9WgXcQ-1A2B3C4D.mp4"
 
     func assertCommon(_ a: [String], _ what: String) {
-        check(a.first == "--ignore-config", "\(what): --ignore-config is first")
+        // UP-1: the owner's own yt-dlp config (cookies, proxy, extractor args) keeps working.
+        check(!a.contains("--ignore-config"), "\(what): --ignore-config is NOT passed")
         check(a.count >= 2 && a[a.count - 2] == "--", "\(what): -- immediately before the operand")
         check(a.last?.hasPrefix("https://www.youtube.com/") == true, "\(what): URL is last")
         check(a.filter { $0 == "--" }.count == 1, "\(what): exactly one --")
@@ -35,7 +36,8 @@ func runYtDlpArgumentsTests() {
         check(!a.contains("--progress-template") && !a.contains("--print") && !a.contains("--progress"), "no progress-template rewrite")
     }
     if let a = try? YtDlpArguments.download(videoId: id, outputPath: out, quality: .best) {
-        check(a.firstIndex(of: "-f").map { $0 > 0 } == true)
+        // UP-1: with --ignore-config gone, -f is the first argument; it must still come before the -- separator.
+        check(a.firstIndex(of: "-f").map { $0 < (a.firstIndex(of: "--") ?? -1) } == true, "-f precedes --")
     }
     // A '%' in a library path must not be read as a template field.
     if let a = try? YtDlpArguments.download(videoId: id, outputPath: "/Volumes/100%(id)s/v/x.mp4", quality: .best) {

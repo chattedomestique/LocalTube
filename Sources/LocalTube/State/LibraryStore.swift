@@ -726,17 +726,26 @@ final class LibraryStore {
 
     /// Back to `queued` (pause, interrupt, or retry eligibility). The reserved
     /// path stays; progress stays unless `keepProgress` is false.
+    ///
+    /// Progress ticks are memory-only (a write per tick would be a write storm),
+    /// so the column-scoped `markQueued` can only keep the database's STALE
+    /// value, normally 0. When progress is kept, the in-memory value is written
+    /// right behind it, so a relaunch shows "Paused 40 %" for a `.part` that
+    /// holds 40 % (LM-9/SC-7). Written from the CURRENT stored copy, ordered
+    /// behind every earlier write, so it cannot revert anything.
     @discardableResult
     func persistDownloadQueued(id: UUID, keepProgress: Bool) -> Bool {
-        guard updateVideoDownloadFields(id: id, { v in
+        guard let queued = updateVideoDownloadFields(id: id, { v in
             v.downloadState = .queued
             if !keepProgress { v.downloadProgress = 0 }
             v.downloadError = nil
             v.downloadErrorKind = nil
             v.nextAttemptAt = nil
-        }) != nil else { return false }
+        }) else { return false }
+        let progressSnapshot: Video? = (keepProgress && queued.downloadProgress > 0) ? queued : nil
         persistOrdered("markQueued") { database in
             try await database.markQueued(id: id, keepProgress: keepProgress)
+            if let progressSnapshot { try await database.updateVideo(progressSnapshot) }
         }
         return true
     }

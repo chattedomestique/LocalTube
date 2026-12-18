@@ -7,19 +7,22 @@ func runBridgeAuthorizationTests() {
     }
 
     // Every message type, with its expected access level (security R1 table).
+    // BA-7: the playlist/queue mutations are admin (PIN-gated edit layer);
+    // a viewer sends none of them.
     let anyone: [T] = [.getState, .playVideo, .stopPlayer, .validatePIN, .dismissPINEntry, .requestEditorMode, .exitEditorMode,
                        .requestEditMode, .endEditMode, .setActiveProfile, .toggleFavorite, .setAutoPlaybackMode,
-                       .createPlaylist, .renamePlaylist, .deletePlaylist, .setActivePlaylist, .addToPlaylist,
-                       .removeFromPlaylist, .reorderPlaylist, .clearPlaylist, .recheckLibraryFolder]
+                       .recheckLibraryFolder]
     let setupOnly: [T] = [.setPIN, .openFolderPicker]
     let admin: [T] = [.addChannel, .deleteChannel, .updateChannel, .addVideoURLs, .deleteVideo, .retryDownload, .saveSettings,
                       .checkDependencies, .syncChannel, .uploadChannelBanner, .addProfile, .updateProfile, .deleteProfile,
                       .setProfileChannels, .toggleChannelHidden, .chooseLibraryFolder, .relocateLibrary, .verifyLibrary,
-                      .revealLibraryFolder, .retryFailedDownloads, .checkForUpdates]
+                      .revealLibraryFolder, .retryFailedDownloads, .checkForUpdates,
+                      .createPlaylist, .renamePlaylist, .deletePlaylist, .setActivePlaylist, .addToPlaylist,
+                      .removeFromPlaylist, .reorderPlaylist, .clearPlaylist]
 
     suite("BridgeAuthorization: table is complete and disjoint")
     let listed = anyone + setupOnly + admin
-    checkEqual(listed.count, 21 + 2 + 21)
+    checkEqual(listed.count, 13 + 2 + 29)
     checkEqual(Set(listed.map(\.rawValue)).count, listed.count, "no message listed twice")
     // The enum has 44 cases today; if a case is added this list is stale and
     // the switch in BridgeAuthorization already fails to compile.

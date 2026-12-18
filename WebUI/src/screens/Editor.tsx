@@ -8,6 +8,7 @@ import { activateOnKey } from '../lib/a11y'
 import { useAddVideos } from '../lib/useAddVideos'
 import { useEscapeKey } from '../lib/useEscapeKey'
 import type { Channel, ChannelType, Video } from '../types'
+import FocusScope from '../components/FocusScope'
 
 // Stable identity for "no videos" so memo deps don't change every render.
 const NO_VIDEOS: Video[] = []
@@ -484,47 +485,49 @@ export default function Editor() {
       {deleteConfirmId && (() => {
         const ch = channels.find(c => c.id === deleteConfirmId)
         return ch ? (
-          <div className="modal-backdrop" role="presentation">
-            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 340, padding: '28px' }}>
-              <div style={{
-                width: 48,
-                height: 48,
-                borderRadius: 14,
-                background: 'rgba(248,113,113,0.1)',
-                border: '1px solid rgba(248,113,113,0.25)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginBottom: 16,
-              }}>
-                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                  <path d="M3 5H17M6 5V4H14V5M8 9V15M12 9V15" stroke="#f87171" strokeWidth="1.8" strokeLinecap="round" />
-                  <path d="M4 5L5 17H15L16 5" stroke="#f87171" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </div>
-              <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{ch.displayName}"?</h2>
-              <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
-                All videos and downloaded files in this channel will be permanently deleted.
-              </p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  autoFocus
-                  className="lt-btn-secondary"
-                  onClick={() => setDeleteConfirmId(null)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="lt-btn-destructive"
-                  onClick={() => handleDeleteChannel(deleteConfirmId)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Delete
-                </button>
+          <FocusScope>
+            <div className="modal-backdrop" role="presentation">
+              <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 340, padding: '28px' }}>
+                <div style={{
+                  width: 48,
+                  height: 48,
+                  borderRadius: 14,
+                  background: 'rgba(248,113,113,0.1)',
+                  border: '1px solid rgba(248,113,113,0.25)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  marginBottom: 16,
+                }}>
+                  <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                    <path d="M3 5H17M6 5V4H14V5M8 9V15M12 9V15" stroke="#f87171" strokeWidth="1.8" strokeLinecap="round" />
+                    <path d="M4 5L5 17H15L16 5" stroke="#f87171" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </div>
+                <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{ch.displayName}"?</h2>
+                <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
+                  All videos and downloaded files in this channel will be permanently deleted.
+                </p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    autoFocus
+                    className="lt-btn-secondary"
+                    onClick={() => setDeleteConfirmId(null)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="lt-btn-destructive"
+                    onClick={() => handleDeleteChannel(deleteConfirmId)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Delete
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          </FocusScope>
         ) : null
       })()}
 

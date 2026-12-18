@@ -55,6 +55,24 @@ enum DownloadStopRequest: Equatable, Sendable {
     }
 }
 
+// MARK: - Launch guard
+//
+// A thread-safe latch for `ShellRunner`'s `shouldLaunch`, which is evaluated on
+// the spawning thread right before `exec`, where the main-actor `stopRequest`
+// cannot be read. Set (on the main actor) BEFORE a registry's `terminateAll`,
+// so a helper that is about to be spawned either sees the latch and never
+// starts, or is already reserved in the registry and is killed on launch
+// (SC-9): no helper can slip through between "checked" and "spawned".
+final class P1aLaunchGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var blocked = false
+
+    var isBlocked: Bool { lock.lock(); defer { lock.unlock() }; return blocked }
+    func setBlocked(_ value: Bool) { lock.lock(); blocked = value; lock.unlock() }
+    /// The `shouldLaunch` closure for `ShellRunner.run` / `stream`.
+    var mayLaunch: @Sendable () -> Bool { { [self] in !self.isBlocked } }
+}
+
 /// Thrown by `checkpoint(_:)` (and mapped by the Task's catch) when the item
 /// was asked to stop.
 struct DownloadStopped: Error, Equatable, Sendable {
@@ -85,6 +103,11 @@ final class DownloadQueueItem: Identifiable {
     /// Every process this item spawned and has not yet seen exit.
     @ObservationIgnored
     let processes = ProcessRegistry()
+
+    /// Mirror of "a stop was requested" readable off the main actor; see
+    /// `P1aLaunchGuard`. Maintained by `requestStop` / `beginRun` only.
+    @ObservationIgnored
+    let launchGuard = P1aLaunchGuard()
 
     /// The running download Task (retained so it is never an orphan and so
     /// the service can tell "slot still held" from "item idle").
@@ -126,6 +149,17 @@ final class DownloadQueueItem: Identifiable {
     func requestStop(_ request: DownloadStopRequest) -> Bool {
         guard request.rank >= stopRequest.rank else { return false }
         if request.rank > stopRequest.rank || stopRequest.rank == 1 { stopRequest = request }
+        // Latch BEFORE the caller kills the registry (see `P1aLaunchGuard`).
+        if !stopRequest.isNone { launchGuard.setBlocked(true) }
         return true
+    }
+
+    /// A new run of this item starts: clears the previous run's stop request
+    /// and latch and counts the run (late callbacks of an earlier run compare
+    /// `runGeneration` and drop themselves).
+    func beginRun() {
+        stopRequest = .none
+        launchGuard.setBlocked(false)
+        runGeneration += 1
     }
 }

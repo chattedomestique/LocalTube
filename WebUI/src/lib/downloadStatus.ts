@@ -31,6 +31,13 @@ export interface GateContext {
   failed: number
   /** Force 12/24-hour clocks; undefined follows the Mac's locale. */
   hour12?: boolean
+  /** True while the queue has work, the gate is open, and nothing has been
+   *  running for a while: LocalTube is holding the queue (retry backoff /
+   *  circuit breaker, D5). See `isQueueIdle` + `useSettledFor`. */
+  stalled?: boolean
+  /** True while a video is playing. Explicit `false` (nothing playing) turns
+   *  the "watching" wording into the 2-minute release grace wording. */
+  playing?: boolean
 }
 
 export interface GateDescription {
@@ -108,12 +115,18 @@ export function windowSummary(start: number, end: number, hour12?: boolean): str
   return `${range} (${formatDuration(len)}${overnight})`
 }
 
-/** "tonight at 11:00 PM", "today at 1:00 AM", "tomorrow at 1:00 AM",
- *  "Friday at 11:00 PM". */
+/** True for a start time that is really "tonight" (9 PM or later). A daytime
+ *  window (say 2 PM) must never be called night. */
+function isTonightHour(hour: number): boolean {
+  return hour >= 21
+}
+
+/** "tonight at 11:00 PM", "today at 1:00 AM", "today at 2:00 PM",
+ *  "tomorrow at 1:00 AM", "Friday at 11:00 PM". */
 export function formatOpensAt(date: Date, now: Date, hour12?: boolean): string {
   const clock = clockOf(date, hour12)
   const diff = dayDiff(date, now)
-  if (diff === 0) return `${date.getHours() >= 17 ? 'tonight' : 'today'} at ${clock}`
+  if (diff === 0) return `${isTonightHour(date.getHours()) ? 'tonight' : 'today'} at ${clock}`
   if (diff === 1) return `tomorrow at ${clock}`
   if (diff > 1 && diff < 7) {
     return `${new Intl.DateTimeFormat(undefined, { weekday: 'long' }).format(date)} at ${clock}`
@@ -182,6 +195,42 @@ export function countDownloads(videos: Record<string, Video[]>): { pending: numb
   return { pending, active, failed }
 }
 
+/** How long the queue must sit idle before the UI calls it "waiting to retry"
+ *  (covers the gap between two downloads and the 1 s count debounce). */
+export const QUEUE_STALL_AFTER_MS = 25_000
+
+/** True when work is queued, the gate is open, and neither the videos nor
+ *  Swift's own counter show anything running. Held for `QUEUE_STALL_AFTER_MS`
+ *  (see `useSettledFor`) this means the retry backoff / circuit breaker is
+ *  parking the queue (D5). */
+export function isQueueIdle(
+  gate: DownloadGateInfo | undefined,
+  counts: { pending: number; active: number },
+): boolean {
+  if (!gate || gate.kind !== 'open') return false
+  return counts.pending > 0 && counts.active === 0 && (gate.active ?? 0) === 0
+}
+
+/** When the last download finished. Swift keeps `lastFinishedAt` in memory
+ *  only, so after a relaunch it is absent; the newest `downloadedAt` among
+ *  the ready videos is the durable answer. Null only when neither exists. */
+export function latestFinishedAt(
+  gate: Pick<DownloadGateInfo, 'lastFinishedAt'> | undefined,
+  videos: Record<string, Video[]>,
+): Date | null {
+  let best = 0
+  const fromGate = gate?.lastFinishedAt ? Date.parse(gate.lastFinishedAt) : NaN
+  if (Number.isFinite(fromGate) && fromGate > 0) best = fromGate
+  for (const list of Object.values(videos)) {
+    for (const v of list) {
+      if (v.downloadState !== 'ready' || !v.downloadedAt) continue
+      const t = Date.parse(v.downloadedAt)
+      if (Number.isFinite(t) && t > best) best = t
+    }
+  }
+  return best > 0 ? new Date(best) : null
+}
+
 // ─── Gate description (R2 status card + R3 chip) ───────────────────────────
 function failedLabelFor(failed: number): string | null {
   return failed > 0 ? `${failed} failed` : null
@@ -196,6 +245,18 @@ function describeOpen(gate: DownloadGateInfo, ctx: GateContext): GateDescription
     let tail = ''
     if (closes) tail = ` The window closes at ${clockOf(closes, ctx.hour12)}.`
     else if (!gate.scheduleEnabled) tail = ' Downloads can run any time, except while a video is playing.'
+    // The retry backoff / circuit breaker (D5) parks the queue without
+    // closing the gate: videos stay queued and nothing runs for minutes.
+    // Say so instead of claiming a download is in progress.
+    if (ctx.stalled) {
+      return {
+        tone: 'neutral',
+        title: 'Waiting to retry',
+        body: `${n} ${plural(n, 'video is', 'videos are')} waiting. LocalTube is pausing briefly after a problem and will try again on its own.${tail}`,
+        chip: { text: `${n} waiting · retrying soon`, icon: 'dots' },
+        failedLabel,
+      }
+    }
     return {
       tone: 'accent',
       title: 'Downloading now',
@@ -247,7 +308,7 @@ function describeOutside(gate: DownloadGateInfo, ctx: GateContext, now: Date): G
         failedLabel,
       }
     }
-    const tonight = dayDiff(opens, now) === 0 && opens.getHours() >= 17
+    const tonight = dayDiff(opens, now) === 0 && isTonightHour(opens.getHours())
     return {
       tone: 'neutral',
       title: tonight ? "Waiting for tonight's window" : 'Waiting for the next download window',
@@ -265,7 +326,43 @@ function describeOutside(gate: DownloadGateInfo, ctx: GateContext, now: Date): G
   }
 }
 
+/** The 120 s release grace: the player is closed but the gate still reads
+ *  "watching". The page is hidden while a video plays (Playback Mode), so a
+ *  person can only read the "watching" text once playback has stopped. */
+export function isReleaseGrace(gate: DownloadGateInfo, now: Date, playing?: boolean): boolean {
+  if (gate.kind !== 'watching') return false
+  if (playing === false) return true
+  const grace = parseIso(gate.graceEndsAt)
+  return grace !== null && grace.getTime() > now.getTime()
+}
+
+function describeGrace(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  const failedLabel = failedLabelFor(ctx.failed)
+  const resumeAt = parseIso(gate.graceEndsAt)
+  const future = resumeAt !== null && resumeAt.getTime() > now.getTime() ? resumeAt : null
+  let body = future
+    ? `Downloads start again at ${clockOf(future, ctx.hour12)}, about 2 minutes after a video ends.`
+    : 'Downloads start again about 2 minutes after a video ends.'
+  if (gate.scheduleEnabled) {
+    const at = future ?? now
+    if (isInsideWindow(gate.windowStartMinute, gate.windowEndMinute, at)) {
+      body += ` They can run until ${formatClock(gate.windowEndMinute, ctx.hour12)}.`
+    } else {
+      const next = parseIso(gate.nextOpensAt)
+      if (next) body += ` The next download window starts ${formatOpensAt(next, now, ctx.hour12)}.`
+    }
+  }
+  return {
+    tone: 'blue',
+    title: 'Starting again soon',
+    body,
+    chip: ctx.pending > 0 ? { text: 'Resuming soon', icon: 'clock' } : null,
+    failedLabel,
+  }
+}
+
 function describeWatching(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  if (isReleaseGrace(gate, now, ctx.playing)) return describeGrace(gate, ctx, now)
   const failedLabel = failedLabelFor(ctx.failed)
   let body = 'Downloads continue on their own when playback stops.'
   if (gate.scheduleEnabled) {
@@ -385,7 +482,7 @@ export function validateWindow(start: number, end: number): WindowValidation | n
   }
   const len = windowLengthMinutes(start, end)
   if (len < 60) {
-    return { level: 'warning', message: "That's a short window. Large videos may take several nights to finish." }
+    return { level: 'warning', message: "That's a short window. Large videos may take several download windows to finish." }
   }
   if (len >= 12 * 60) {
     return { level: 'info', message: "That's a long window. Downloads may still be running in the evening." }
@@ -466,6 +563,7 @@ export function itemStatus(
   gate: DownloadGateInfo | undefined,
   now: Date = new Date(),
   hour12?: boolean,
+  playing?: boolean,
 ): ItemStatus | null {
   switch (video.downloadState) {
     case 'ready':
@@ -487,7 +585,7 @@ export function itemStatus(
         overlay: 0.78,
       }
     case 'queued':
-      return queuedStatus(video, gate, now, hour12)
+      return queuedStatus(video, gate, now, hour12, playing)
     default: {
       const unreachable: never = video.downloadState
       void unreachable
@@ -501,6 +599,7 @@ function queuedStatus(
   gate: DownloadGateInfo | undefined,
   now: Date,
   hour12?: boolean,
+  playing?: boolean,
 ): ItemStatus {
   const pct = percent(video.downloadProgress)
   const hasPartial = pct > 0
@@ -523,9 +622,15 @@ function queuedStatus(
       }
     }
     case 'watching':
-      return hasPartial
-        ? { tone: 'blue', label: `Paused · ${pct}%`, detail: 'Will continue automatically', icon: 'pause', progress: video.downloadProgress, overlay: 0.45 }
-        : { tone: 'blue', label: 'Paused while watching', detail: 'Will continue automatically', icon: 'pause', overlay: 0.45 }
+      if (hasPartial) {
+        return { tone: 'blue', label: `Paused · ${pct}%`, detail: 'Will continue automatically', icon: 'pause', progress: video.downloadProgress, overlay: 0.45 }
+      }
+      // The player is closed and the 2-minute grace is running: nothing is
+      // being watched any more, so do not say it is.
+      if (isReleaseGrace(gate, now, playing)) {
+        return { tone: 'blue', label: 'Starting again soon', detail: 'Will continue automatically', icon: 'clock', overlay: 0.45 }
+      }
+      return { tone: 'blue', label: 'Paused while watching', detail: 'Will continue automatically', icon: 'pause', overlay: 0.45 }
     case 'dependencies':
       return { tone: 'amber', label: 'Needs download tools', icon: 'warning', overlay: 0.45 }
     case 'lowDisk':

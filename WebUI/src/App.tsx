@@ -129,7 +129,7 @@ function LibraryLoadError({ message }: { message: string }) {
 }
 
 function AppContent() {
-  const { state, nav, navigateTo, libraryUI } = useAppStore()
+  const { state, nav, navigateTo, libraryUI, postPinNav, setPostPinNav } = useAppStore()
   const {
     isOnboarding, needsPINSetup, showPINEntry, appMode, profiles, activeProfileId,
     libraryFolderAvailable, libraryLoadError,
@@ -159,11 +159,15 @@ function AppContent() {
   // editor mode and you had to know about a separate "Manage" button.
   useEffect(() => {
     if (appMode === 'editor' && !EDITOR_TAB_SCREENS.has(nav.screen)) {
-      navigateTo({ screen: 'editor' })
+      // The picker's "Settings" button asked to land somewhere other than the
+      // Editor tab once the PIN is accepted (BA-10).
+      const wanted = postPinNav && EDITOR_TAB_SCREENS.has(postPinNav.screen) ? postPinNav : { screen: 'editor' as const }
+      navigateTo(wanted)
+      if (postPinNav) setPostPinNav(undefined)
     } else if (appMode === 'viewer' && EDITOR_TAB_SCREENS.has(nav.screen)) {
       navigateTo({ screen: 'library' })
     }
-  }, [appMode, nav.screen, navigateTo])
+  }, [appMode, nav.screen, navigateTo, postPinNav, setPostPinNav])
 
   // Full-screen flows
   if (libraryLoadError) {
@@ -180,10 +184,16 @@ function AppContent() {
 
   // Configured folder is unreachable (drive unplugged). Block everything
   // — playback, downloads, edits — until it's back or relocated.
+  // The parent's way in is the PIN (Admin mode menu item), so the PIN prompt
+  // must be reachable here: LibraryUnavailable shows the child a plain "ask a
+  // grown-up" screen and keeps the technical text and Locate for admins.
   if (!libraryFolderAvailable) {
     return (
       <>
         <LibraryUnavailable />
+        <MountWithExit show={showPINEntry}>
+          <PINEntry />
+        </MountWithExit>
         {libraryUI.pendingFolderAnalysis && <RelocateLibraryModal />}
         <ToastHost />
       </>
@@ -208,7 +218,10 @@ function AppContent() {
   } else {
     switch (nav.screen) {
       case 'channel':  screen = <Channel />;  break
-      case 'settings': screen = <Settings />; break  // viewer-mode fallback
+      // Settings carries the download machinery, the library path and the
+      // dependency status: never render it for the viewer, not even for the
+      // frame before the effect above sends them back to the library.
+      case 'settings': screen = <Library />;  break
       case 'editor':   screen = <Library />;  break  // safety: viewer w/ stale nav
       case 'profiles': screen = <Library />;  break  // safety: viewer w/ stale nav
       case 'library':

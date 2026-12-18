@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useAppStore } from '../store'
-import { addVideosToast, chunkUrls, type AddVideosPlan } from './addVideos'
+import { addVideosToast, chunkUrls, tooLongSentence, type AddVideosPlan } from './addVideos'
 
 /**
  * Returns the function that carries out an "Add Videos" plan for one channel:
@@ -14,7 +14,12 @@ export function useAddVideos(channelId: string | undefined): (plan: AddVideosPla
   const gate = state.downloadGate
 
   return useCallback((plan: AddVideosPlan) => {
-    if (!channelId || plan.urls.length === 0) return
+    if (!channelId) return
+    if (plan.urls.length === 0) {
+      // Nothing was sendable, but never leave the parent guessing why.
+      if (plan.tooLong > 0) showToast(tooLongSentence(plan.tooLong), 'warning')
+      return
+    }
     for (const urls of chunkUrls(plan.urls)) {
       send({ type: 'addVideoURLs', payload: { channelId, urls } })
     }

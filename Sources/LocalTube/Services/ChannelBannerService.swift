@@ -10,12 +10,41 @@ enum ChannelBannerService {
 
     /// Fetches the channel banner URL via yt-dlp --dump-single-json and
     /// downloads it to `<rootFolder>/<sanitizedFolderName>/banner.jpg`.
-    /// Returns the local file path on success, nil on any failure.
+    /// Returns the local file path on success, nil on any failure (including
+    /// "stopped because someone started watching": the caller retries with the
+    /// next sync, the channel still has no banner). Use `fetchBanner` to tell
+    /// those two apart.
     static func fetchAndDownload(
         youtubeChannelId: String,
         sanitizedFolderName: String,
-        rootFolder: String
+        rootFolder: String,
+        shouldLaunch: (@Sendable () -> Bool)? = nil
     ) async -> String? {
+        do {
+            return try await fetchBanner(
+                youtubeChannelId: youtubeChannelId,
+                sanitizedFolderName: sanitizedFolderName,
+                rootFolder: rootFolder,
+                shouldLaunch: shouldLaunch)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Same work as `fetchAndDownload`, but a helper that was stopped on purpose
+    /// (`ProcessRegistry.maintenance.terminateAll()` when the player opens, or
+    /// `shouldLaunch` saying no) throws `ShellError.cancelled` instead of
+    /// returning nil. Every other failure still returns nil.
+    ///
+    /// The yt-dlp run is a class-B helper in `ProcessRegistry.maintenance`.
+    /// `shouldLaunch` is asked twice: right before yt-dlp starts and again
+    /// before the image is fetched, so nothing new starts once playback has.
+    static func fetchBanner(
+        youtubeChannelId: String,
+        sanitizedFolderName: String,
+        rootFolder: String,
+        shouldLaunch: (@Sendable () -> Bool)? = nil
+    ) async throws -> String? {
         guard LibraryPaths.isSafeComponent(sanitizedFolderName) else { return nil }
         let destDir = (rootFolder as NSString).appendingPathComponent(sanitizedFolderName)
         let destPath = (destDir as NSString).appendingPathComponent("banner.jpg")
@@ -31,10 +60,19 @@ enum ChannelBannerService {
         // --playlist-items 1 fetches just one video entry but still includes
         // all channel-level thumbnail metadata (banner, avatar, etc.) in the
         // top-level JSON object. The builder validates the reference and adds
-        // `--ignore-config` / `--`.
+        // `--` before the URL.
         guard let arguments = try? YtDlpArguments.banner(channelRef: youtubeChannelId) else { return nil }
         let ytDlp = await ChannelResolverService.findYtDlp()
-        let json = try? await ShellRunner.run(ytDlp, args: arguments, background: true)
+        let json: String?
+        do {
+            json = try await ShellRunner.run(
+                ytDlp, args: arguments,
+                registry: ProcessRegistry.maintenance, background: true, shouldLaunch: shouldLaunch)
+        } catch ShellError.cancelled {
+            throw ShellError.cancelled
+        } catch {
+            json = nil
+        }
         guard let json, !json.isEmpty,
               let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -49,6 +87,9 @@ enum ChannelBannerService {
         // https only: the URL comes out of yt-dlp's JSON, so nothing else
         // (file:, ftp:, http:) is ever fetched.
         guard let url = URL(string: bannerURL), url.scheme?.lowercased() == "https" else { return nil }
+        // Nothing new may start once someone is watching: ask again before the
+        // image request (the yt-dlp run above can take a while).
+        if let shouldLaunch, !shouldLaunch() { throw ShellError.cancelled }
         do {
             try FileManager.default.createDirectory(
                 atPath: destDir,

@@ -173,6 +173,34 @@ private func evaluatorMatrix(_ ny: Calendar) {
     lenient.freeBytes = 5 * gb - 1
     check(!DownloadGateEvaluator.evaluate(lenient, now: night, calendar: ny).allowsDownloads, "below floor paused")
 
+    // Hysteresis (pure): enter below the floor, leave only at floor + 1 GiB.
+    var band = DownloadGateInputs()
+    band.freeBytes = 5 * gb + gb / 2
+    check(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny).allowsDownloads,
+          "not latched: 5.5 GB is above the 5 GB floor")
+    band.lowDiskLatched = true
+    checkEqual(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny),
+               .pausedLowDisk(freeBytes: 5 * gb + gb / 2, neededBytes: 6 * gb),
+               "latched: still held inside the 1 GiB band, needed = release threshold")
+    band.freeBytes = 6 * gb - 1
+    check(!DownloadGateEvaluator.evaluate(band, now: night, calendar: ny).allowsDownloads, "one byte short of the release")
+    band.freeBytes = 6 * gb
+    check(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny).allowsDownloads, "floor + 1 GiB releases")
+    band.freeBytes = nil
+    check(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny).allowsDownloads, "unknown never blocks, latched or not")
+    band.freeBytes = gb
+    checkEqual(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny),
+               .pausedLowDisk(freeBytes: gb, neededBytes: 5 * gb), "well below the floor: needed = the floor")
+    check(DownloadGateEvaluator.isLowDisk(freeBytes: 5 * gb - 1, minFreeBytes: 5 * gb, latched: false))
+    check(!DownloadGateEvaluator.isLowDisk(freeBytes: 5 * gb, minFreeBytes: 5 * gb, latched: false))
+    check(DownloadGateEvaluator.isLowDisk(freeBytes: 5 * gb, minFreeBytes: 5 * gb, latched: true))
+    checkEqual(DownloadGateEvaluator.releaseThreshold(minFreeBytes: 5 * gb), 6 * gb)
+    checkEqual(DownloadGateEvaluator.releaseThreshold(minFreeBytes: Int64.max), Int64.max, "no overflow")
+    // A hold with higher priority still wins over a latched disk.
+    band.freeBytes = 5 * gb + gb / 2
+    band.libraryAvailable = false
+    checkEqual(DownloadGateEvaluator.evaluate(band, now: night, calendar: ny), .pausedLibraryUnavailable)
+
     // Schedule disabled: open at noon with no closesAt, but watching still wins.
     var off = DownloadGateInputs()
     off.schedule.enabled = false

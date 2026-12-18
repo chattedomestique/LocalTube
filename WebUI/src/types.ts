@@ -160,6 +160,10 @@ export interface LibraryFolderAnalysis {
   libraryBytes: number
   canMove: boolean
   canAdopt: boolean
+  /** False when the CURRENT library folder cannot be reached (unplugged
+      drive), so nothing can be moved out of it. Absent on an older Swift
+      build: treated as reachable. */
+  currentRootReachable?: boolean
 }
 
 export type LibraryRelocationMode = 'move' | 'adopt' | 'switch'

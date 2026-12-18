@@ -27,6 +27,12 @@ struct DownloadToolOverrides {
 struct DownloadAttemptFailure: Error {
     let kind: DownloadFailureKind
     let message: String
+    /// Only meaningful for `.environment`: true when the whole machine is at
+    /// fault (disk full, library volume gone, tool missing), which holds the
+    /// queue behind the circuit breaker. False when only this video's path is
+    /// (permission denied, I/O error on its file): that is counted against the
+    /// video and must never starve the others (HB-1).
+    var systemic: Bool = true
 }
 
 // MARK: - Download Service
@@ -51,6 +57,12 @@ struct DownloadAttemptFailure: Error {
 //  • Download-state writes go through LibraryStore's ordered, column-scoped
 //    methods and mutate the CURRENT stored video, never a stale snapshot.
 //  • A database error after the file is on disk is never a download failure.
+//  • Free space is sampled independently of the gate verdict (before the gate
+//    check in `processNext` and by a 60 s maintenance tick while work is
+//    pending or the disk is low), so a low-disk hold lifts by itself and the
+//    floor is also enforced while a download runs.
+//  • A missing ffprobe never fails or stalls a download: the file is then
+//    validated structurally and marked ready.
 
 @Observable
 @MainActor
@@ -81,9 +93,18 @@ final class DownloadService {
     /// Minimum spacing of free-space samples fed to the gate.
     @ObservationIgnored
     private let freeSpaceSampleInterval: TimeInterval = 60
-    /// Delays between background retries of a success write that failed.
+    /// Delays between background retries of a success write that failed; the
+    /// last one repeats until the write lands (LM-8).
     @ObservationIgnored
     var finalizationRetryDelays: [TimeInterval] = [30, 120, 600, 1800]
+    /// Spacing of the maintenance tick that re-samples free space while work
+    /// is pending or the disk is low (LC-1).
+    @ObservationIgnored
+    var maintenanceInterval: TimeInterval = 60
+    /// After a wake from sleep the stopped downloads wait this long before
+    /// they restart, so Wi-Fi is back (SC-2). Tests use 0.
+    @ObservationIgnored
+    var wakeSettleDelay: TimeInterval = 15
 
     // MARK: Test seams
 
@@ -117,11 +138,22 @@ final class DownloadService {
     private var lastFreeSample: Date?
     private var loggedGateKind: String?
     private var loggedFolderUnavailable = false
+    private var loggedMissingFfprobe = false
+    /// True from a wake until `wakeSettleDelay` has passed: nothing restarts.
+    private var wakeSettling = false
     @ObservationIgnored private var breakerWakeTask: Task<Void, Never>?
     @ObservationIgnored private var finalizationRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var maintenanceTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeSettleTask: Task<Void, Never>?
     @ObservationIgnored private var pendingFinalizations: [UUID: PendingFinalization] = [:]
+    /// The kind of each video's last failure, so a change of cause starts its
+    /// own attempt count instead of inheriting another cause's (LM-10).
+    @ObservationIgnored private var lastFailureKind: [UUID: DownloadFailureKind] = [:]
     /// Helpers the service itself spawns outside any item (adoption probes).
     @ObservationIgnored private let serviceProcesses = ProcessRegistry()
+    /// Latched while the player is up: no service-level helper may launch
+    /// (read by ShellRunner's `shouldLaunch` off the main actor).
+    @ObservationIgnored private let helperGuard = P1aLaunchGuard()
 
     private struct PendingFinalization {
         var path: String
@@ -222,6 +254,7 @@ final class DownloadService {
     /// resurrects a row or recreates a folder.
     func cancelDownloads(forVideoIds ids: Set<UUID>) {
         guard let appState = appState else { return }
+        for id in ids { lastFailureKind[id] = nil }
         for item in appState.downloadQueue where ids.contains(item.videoId) && item.isLive {
             if runningVideoIds.contains(item.videoId) {
                 item.requestStop(.delete)
@@ -255,9 +288,11 @@ final class DownloadService {
         AppLogger.info("suspendAll(\(reason)): signalled \(killed) process(es)")
     }
 
-    /// Lifts the hold set by `suspendAll` and starts whatever is waiting.
+    /// Lifts the hold set by `suspendAll` and starts whatever is waiting. The
+    /// library may now live on another volume: free space is re-read first.
     func resumeAfterSuspend() async {
         holdStarts = false
+        await refreshFreeSpace()
         await processNext()
     }
 
@@ -265,18 +300,24 @@ final class DownloadService {
     /// item stopped, kills the trees and BLOCKS (≤ ~1.5 s per registry) until
     /// they are dead, then puts the videos back to `queued` in memory. A
     /// survivor would race the resumed download on the next launch (AUDIT P12).
+    /// The class-B helper registry (`ProcessRegistry.maintenance`) goes too.
     func suspendAllForQuit() {
         guard let appState = appState else { return }
         holdStarts = true
+        maintenanceTask?.cancel(); maintenanceTask = nil
+        wakeSettleTask?.cancel(); wakeSettleTask = nil
+        helperGuard.setBlocked(true)
         let live = appState.downloadQueue.filter { $0.isLive }
         for item in live { item.requestStop(.suspend(reason: "quit")) }
         // SIGTERM everything first so all trees die in parallel...
         for item in live { item.processes.terminateAll(grace: 0.5) }
         serviceProcesses.terminateAll(grace: 0.5)
+        ProcessRegistry.maintenance.terminateAll(grace: 0.5)
         // ...then wait for them (and SIGKILL stragglers, since the deferred
         // escalation would never run in a dying process).
         for item in live where !item.processes.isEmpty { item.processes.terminateAllAndWait(timeout: 1.5) }
         if !serviceProcesses.isEmpty { serviceProcesses.terminateAllAndWait(timeout: 1.5) }
+        if !ProcessRegistry.maintenance.isEmpty { ProcessRegistry.maintenance.terminateAllAndWait(timeout: 1.5) }
 
         for item in live {
             if let v = appState.videoById(item.videoId), v.downloadState == .downloading {
@@ -290,16 +331,36 @@ final class DownloadService {
 
     /// After the Mac woke from sleep: connections are dead, so stop the
     /// running trees now instead of waiting for the 10-minute stall watchdog.
-    /// The Tasks unwind to `waiting` and restart themselves if the gate is open.
+    /// The Tasks unwind to `waiting`; nothing restarts until `wakeSettleDelay`
+    /// has passed (Wi-Fi is usually not back yet, and a download started into
+    /// a dead network fails as `transient` and costs the video a day, SC-2),
+    /// then the queue restarts itself if the gate is open.
     func restartActiveDownloadsAfterWake() {
         guard let appState = appState else { return }
-        var killed = 0
+        var registries: [ProcessRegistry] = []
         for item in appState.downloadQueue where item.state == .active {
             item.requestStop(.suspend(reason: "wake"))
-            killed += item.processes.terminateAll()
+            registries.append(item.processes)
         }
+        let killed = ProcessRegistry.terminateAll(registries)
         AppLogger.info("Wake: stopped \(killed) process(es) for restart")
-        Task { [weak self] in await self?.processNext() }
+
+        wakeSettleTask?.cancel()
+        wakeSettleTask = nil
+        guard wakeSettleDelay > 0 else {
+            wakeSettling = false
+            Task { [weak self] in await self?.processNext() }
+            return
+        }
+        wakeSettling = true
+        let delay = wakeSettleDelay
+        wakeSettleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.wakeSettling = false
+            self.wakeSettleTask = nil
+            await self.processNext()
+        }
     }
 
     // MARK: - Gate reaction
@@ -308,11 +369,14 @@ final class DownloadService {
     /// ANY verdict change, including `.open(closesAt:)` → `.open(closesAt:)`
     /// with a different `closesAt`: compare kinds before doing anything.
     func gateStateDidChange(from old: DownloadGateState, to new: DownloadGateState) {
+        // First: no service-level helper may launch while the player is up.
+        if case .pausedWatching = new { helperGuard.setBlocked(true) } else { helperGuard.setBlocked(false) }
         if new.allowsDownloads {
             guard !old.allowsDownloads else { return }
             Task { [weak self] in await self?.processNext() }
             return
         }
+        if case .pausedLowDisk = new { armMaintenanceTick() }   // lifts itself once space is back
         suspendActiveDownloads(reason: new)
     }
 
@@ -322,6 +386,10 @@ final class DownloadService {
     /// item that is already merging/finalizing gets up to `mergeGraceSeconds`
     /// (a mux is seconds of local I/O; killing it costs the video a whole day).
     /// Never for watching / library / dependencies / disk.
+    ///
+    /// While WATCHING the class-B helpers die with the downloads (adoption
+    /// probes, the maintenance registry: channel listing, banner art, ...),
+    /// all in ONE process-table snapshot (AC-1).
     private func suspendActiveDownloads(reason: DownloadGateState) {
         guard let appState = appState else { return }
         let started = DispatchTime.now().uptimeNanoseconds
@@ -329,7 +397,7 @@ final class DownloadService {
         var allowGrace = false
         if case .closedOutsideWindow = reason { allowGrace = true }
 
-        var killed = 0
+        var registries: [ProcessRegistry] = []
         var graced: [(DownloadQueueItem, Int)] = []
         for item in appState.downloadQueue where item.state == .active {
             if allowGrace, item.stopRequest.isNone, item.phase == .merging || item.phase == .finalizing {
@@ -337,8 +405,13 @@ final class DownloadService {
                 continue
             }
             item.requestStop(.suspend(reason: label))
-            killed += item.processes.terminateAll()
+            registries.append(item.processes)
         }
+        if case .pausedWatching = reason {
+            registries.append(serviceProcesses)
+            registries.append(ProcessRegistry.maintenance)
+        }
+        let killed = ProcessRegistry.terminateAll(registries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
         AppLogger.info("Gate pause: killed \(killed) process(es) in \(Int(ms.rounded())) ms (\(label))")
 
@@ -372,6 +445,7 @@ final class DownloadService {
             return
         }
         appState.downloadQueue.removeAll { $0.videoId == video.id }
+        lastFailureKind[video.id] = nil
 
         // Reset on the CURRENT stored copy (never the caller's snapshot) and
         // persist it ordered behind every earlier write.
@@ -409,6 +483,12 @@ final class DownloadService {
     /// the circuit breaker is holding the queue. Parked videos, permanent
     /// failures that are not yet due and cancelled ones are left alone.
     /// Returns the number of videos re-queued.
+    ///
+    /// Cheap and idempotent, so a timer may call it freely: one pass over the
+    /// in-memory videos (no I/O, no allocation when nothing failed), and a
+    /// second call right after the first finds nothing left to do (the videos
+    /// are queued and live by then). All channels are covered, manual ones
+    /// included.
     @discardableResult
     func requeueEligible(now: Date = Date()) async -> Int {
         guard let appState = appState else { return 0 }
@@ -416,15 +496,19 @@ final class DownloadService {
             AppLogger.info("requeueEligible: circuit breaker is open, nothing re-queued")
             return 0
         }
-        let liveIds = Set(appState.downloadQueue.filter { $0.isLive }.map { $0.videoId })
+        var liveIds: Set<UUID>?
         var count = 0
         for channel in appState.channels {
             var batch: [Video] = []
-            for video in appState.videosForChannel(channel.id)
-            where video.downloadState == .error && !liveIds.contains(video.id) {
+            for video in appState.videosForChannel(channel.id) where video.downloadState == .error {
+                if liveIds == nil { liveIds = Set(appState.downloadQueue.filter { $0.isLive }.map { $0.videoId }) }
+                guard !(liveIds?.contains(video.id) ?? false) else { continue }
                 let kind = video.downloadErrorKind.flatMap(DownloadFailureKind.init(rawValue:))
                 guard policy.isEligible(kind: kind, attemptCount: video.attemptCount,
                                         nextAttemptAt: video.nextAttemptAt, now: now) else { continue }
+                // Remember why it failed: the next failure of another cause
+                // starts its own count (LM-10).
+                if let kind { rememberCause(kind, for: video.id) }
                 // A rejected file is gone, so there is no progress to keep.
                 appState.library.persistDownloadQueued(id: video.id, keepProgress: kind != .corrupt)
                 batch.append(appState.videoById(video.id) ?? video)
@@ -474,6 +558,9 @@ final class DownloadService {
     func resumePendingDownloads() async -> Int {
         guard let appState = appState else { return 0 }
         holdStarts = false
+        // A relocation or a changed setting may have moved the library to
+        // another volume: never judge the new one by the old one's free space.
+        await refreshFreeSpace()
         var count = 0
         for channel in appState.channels {
             let pending = appState.videosForChannel(channel.id)
@@ -498,7 +585,12 @@ final class DownloadService {
     /// an old-scheme file survived) is finalized as ready when the file passes
     /// `MediaValidator`. Safe to call at launch and from verify; skips
     /// videos that have a running download. Spawns ffprobe only while nobody
-    /// is watching. Returns how many videos were adopted.
+    /// is watching, at background QoS, through the service's own registry so
+    /// the player opening kills it. Returns how many videos were adopted.
+    ///
+    /// One directory listing per channel (indexed by uuid8, taken off the main
+    /// actor): a first-sync backlog of thousands of queued videos costs a
+    /// dictionary lookup each, not a listing each (UP-4/GB-9).
     @discardableResult
     func adoptFinishedDownloads() async -> Int {
         guard let appState = appState,
@@ -506,21 +598,33 @@ final class DownloadService {
               SettingsService.isDirectory(atPath: root) else { return 0 }
         let mode = ValidationMode(quality: appState.settings.downloadQuality)
         var adopted = 0
+        helperGuard.setBlocked(appState.downloadGate.isWatching)
 
         for channel in appState.channels {
+            let pending = appState.videosForChannel(channel.id)
+                .filter { $0.downloadState != .ready && !runningVideoIds.contains($0.id) }
+            guard !pending.isEmpty else { continue }
+            if appState.downloadGate.isWatching { return adopted }
+
             let videosDir = channel.videosPath(rootFolder: root)
-            for video in appState.videosForChannel(channel.id)
-            where video.downloadState != .ready && !runningVideoIds.contains(video.id) {
+            let snapshot = await Task.detached(priority: .utility) { OutputNaming.snapshot(of: videosDir) }.value
+
+            for video in pending {
                 if appState.downloadGate.isWatching { return adopted }
+                // Things moved while this loop was suspended in a probe.
+                guard !runningVideoIds.contains(video.id),
+                      let stored = appState.videoById(video.id), stored.downloadState != .ready else { continue }
 
                 var candidate: String?
                 if !video.localFilePath.isEmpty, LibraryPaths.isPath(video.localFilePath, under: root) {
                     candidate = video.localFilePath
-                } else if let found = OutputNaming.adoptExisting(in: videosDir, uuid8: OutputNaming.uuid8(of: video.id)) {
+                } else if let snapshot,
+                          let found = OutputNaming.adoptExisting(in: snapshot, uuid8: OutputNaming.uuid8(of: video.id),
+                                                                 youtubeId: video.youtubeVideoId) {
                     candidate = found
                 }
                 guard let path = candidate,
-                      let size = Self.fileSize(atPath: path), size >= MediaValidator.minimumBytes else { continue }
+                      let size = Self.fileSize(atPath: path), size >= MediaValidator.absoluteMinimumBytes else { continue }
 
                 let verdict = await probe(path: path, registry: serviceProcesses,
                                           expectedDuration: video.durationSeconds > 0 ? video.durationSeconds : nil,
@@ -528,13 +632,14 @@ final class DownloadService {
                 guard case .ok(let duration)? = verdict else { continue }
                 // The player may have opened during the probe.
                 if appState.downloadGate.isWatching { return adopted }
-                guard appState.videoById(video.id) != nil else { continue }
+                guard appState.videoById(video.id) != nil, !runningVideoIds.contains(video.id) else { continue }
 
                 let thumbnailPath = ThumbnailService.thumbnailPath(for: video, channel: channel, rootFolder: root)
                 if !FileManager.default.fileExists(atPath: thumbnailPath) {
                     try? FileManager.default.createDirectory(
                         atPath: channel.thumbnailsPath(rootFolder: root), withIntermediateDirectories: true)
-                    await extractThumbnail(videoPath: path, outputPath: thumbnailPath, registry: serviceProcesses)
+                    await extractThumbnail(videoPath: path, outputPath: thumbnailPath, registry: serviceProcesses,
+                                           shouldLaunch: helperGuard.mayLaunch, background: true)
                 }
                 let hasThumb = FileManager.default.fileExists(atPath: thumbnailPath)
                 let version = (appState.videoById(video.id)?.thumbnailVersion ?? 0) + 1
@@ -542,16 +647,18 @@ final class DownloadService {
                 do {
                     let applied = try await appState.library.persistDownloadFinalized(
                         id: video.id, path: path, thumbnailPath: hasThumb ? thumbnailPath : "",
-                        duration: duration, thumbnailVersion: version, retryDelays: [])
+                        duration: duration > 0 ? duration : video.durationSeconds,
+                        thumbnailVersion: version, retryDelays: [])
                     guard applied else { continue }
                 } catch {
                     AppLogger.error("adoptFinishedDownloads: could not persist \(video.title): \(error.localizedDescription)")
                     pendingFinalizations[video.id] = PendingFinalization(
                         path: path, thumbnailPath: hasThumb ? thumbnailPath : "",
-                        duration: duration, thumbnailVersion: version)
+                        duration: duration > 0 ? duration : video.durationSeconds, thumbnailVersion: version)
                     scheduleFinalizationRetry()
                 }
                 adopted += 1
+                lastFailureKind[video.id] = nil
                 AppLogger.info("Adopted finished download: \(video.title)")
                 // A waiting queue entry for it has nothing left to do.
                 for item in appState.downloadQueue where item.videoId == video.id && item.state == .waiting {
@@ -570,7 +677,18 @@ final class DownloadService {
     /// to immediately pull the next waiting item off the queue.
     private func processNext() async {
         guard let appState = appState else { return }
-        guard !holdStarts else { return }
+
+        // Free space is sampled BEFORE (and independently of) the gate check:
+        // the verdict itself depends on it, so sampling only while the gate
+        // is open left a low-disk hold that nothing could ever lift (LC-1).
+        // Throttled to once a minute; a failed sample is simply "unknown".
+        if let root = appState.settings.downloadFolderPath, !root.isEmpty {
+            await sampleFreeSpaceIfNeeded(root)
+        }
+        armMaintenanceTick()
+        if !pendingFinalizations.isEmpty { scheduleFinalizationRetry() }
+
+        guard !holdStarts, !wakeSettling else { return }
 
         // The gate is authoritative and fails closed. Items stay `.waiting`
         // and videos `.queued`; nothing is written.
@@ -589,13 +707,8 @@ final class DownloadService {
         }
         loggedFolderUnavailable = false
 
-        await sampleFreeSpaceIfNeeded(rootFolder)
-        // Re-check after the await: the player may have opened, the window
-        // closed, or a suspendAll landed while we were sampling.
-        guard !holdStarts, gateAllowsStart(appState) else { return }
-
         while activeDownloadCount < maxConcurrent {
-            if holdStarts || !gateAllowsStart(appState) { break }
+            if holdStarts || wakeSettling || !gateAllowsStart(appState) { break }
             guard let item = appState.downloadQueue.first(where: {
                 $0.state == .waiting && !runningVideoIds.contains($0.videoId)
             }) else { break }
@@ -643,8 +756,7 @@ final class DownloadService {
             )
             item.state = .active
             item.phase = .waiting
-            item.stopRequest = .none
-            item.runGeneration += 1
+            item.beginRun()
             item.progress = video.downloadProgress
             activeDownloadCount += 1
             runningVideoIds.insert(video.id)
@@ -668,11 +780,13 @@ final class DownloadService {
         return false
     }
 
-    /// Free-space sample for the gate: at most once per minute, off the main
-    /// thread (a hung network volume must not freeze the UI).
-    private func sampleFreeSpaceIfNeeded(_ root: String) async {
+    /// Free-space sample for the gate: at most once per minute unless `force`,
+    /// off the main thread (a hung network volume must not freeze the UI).
+    /// The gate re-judges on every sample, so this is what lifts a low-disk
+    /// hold and what enforces the floor while a download runs.
+    private func sampleFreeSpaceIfNeeded(_ root: String, force: Bool = false) async {
         let now = clock()
-        if let last = lastFreeSample, now.timeIntervalSince(last) < freeSpaceSampleInterval { return }
+        if !force, let last = lastFreeSample, now.timeIntervalSince(last) < freeSpaceSampleInterval { return }
         lastFreeSample = now
         let free: Int64?
         if let provider = freeBytesProvider {
@@ -680,13 +794,70 @@ final class DownloadService {
         } else {
             free = await Task.detached(priority: .utility) { Self.freeBytes(atPath: root) }.value
         }
-        appState?.downloadGate.setFreeBytes(free)
+        guard let gate = appState?.downloadGate else { return }
+        if gate.inputs.freeBytes != free { gate.setFreeBytes(free) }
+    }
+
+    /// Re-reads free space NOW (relocation, a changed free-space setting, a
+    /// new library volume). Safe to call from anywhere on the main actor.
+    func refreshFreeSpace() async {
+        guard let root = appState?.settings.downloadFolderPath, !root.isEmpty else { return }
+        await sampleFreeSpaceIfNeeded(root, force: true)
+    }
+
+    /// Whether the maintenance tick still has a reason to run: work is
+    /// pending (the floor must hold mid-download too) or the gate is waiting
+    /// for space to come back.
+    private var needsMaintenance: Bool {
+        if pendingCount > 0 { return true }
+        if case .pausedLowDisk? = appState?.downloadGate.evaluateNow() { return true }
+        return false
+    }
+
+    /// Starts the 60 s tick (idempotent). It ends by itself when there is
+    /// nothing left to watch and is re-armed by the next `processNext`.
+    private func armMaintenanceTick() {
+        guard maintenanceTask == nil, needsMaintenance else { return }
+        maintenanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let interval = self?.maintenanceInterval else { return }
+                try? await Task.sleep(nanoseconds: UInt64(max(0.001, interval) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                await self.maintenanceTick()
+                if !self.needsMaintenance {
+                    self.maintenanceTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    /// One tick: sample, which lets the gate suspend a running download that
+    /// has pushed the disk under its floor or reopen a low-disk hold, then give
+    /// the queue a nudge in case a wake-up was lost.
+    private func maintenanceTick() async {
+        await refreshFreeSpace()
+        guard let appState, !holdStarts, !wakeSettling, appState.downloadGate.evaluateNow().allowsDownloads,
+              appState.downloadQueue.contains(where: { $0.state == .waiting }) else { return }
+        await processNext()
     }
 
     private nonisolated static func freeBytes(atPath path: String) -> Int64? {
-        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
-              let free = attrs[.systemFreeSize] as? NSNumber else { return nil }
-        return free.int64Value
+        var best: Int64?
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
+           let free = attrs[.systemFreeSize] as? NSNumber {
+            best = free.int64Value
+        }
+        #if canImport(Darwin)
+        // `systemFreeSize` leaves out purgeable APFS space (caches, local
+        // snapshots) the OS hands back on demand: a Mac Finder calls "plenty
+        // free" could read below the floor and hold downloads forever.
+        if let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            best = max(best ?? 0, important)
+        }
+        #endif
+        return best
     }
 
     /// When the breaker is open, nothing is waiting on a timer: arm one so the
@@ -791,6 +962,13 @@ final class DownloadService {
     private static func classifyUnexpected(_ error: Error) -> DownloadAttemptFailure {
         let text = error.localizedDescription
         let kind = DownloadFailureClassifier.classify(errorLines: [text], exitCode: nil, wasStalled: false)
+        // An environment error that names only one video's path is that
+        // video's failure (HB-1); anything else holds the queue.
+        if kind == .environment, !DownloadFailureClassifier.isSystemicEnvironment(errorLines: [text]) {
+            return DownloadAttemptFailure(
+                kind: .environment, message: DownloadFailureClassifier.userMessage(for: .transient, errorLines: [text]),
+                systemic: false)
+        }
         return DownloadAttemptFailure(kind: kind, message: DownloadFailureClassifier.userMessage(for: kind, errorLines: [text]))
     }
 
@@ -799,8 +977,10 @@ final class DownloadService {
     private func handleFailure(_ failure: DownloadAttemptFailure, item: DownloadQueueItem, ctx: RunContext) -> Bool {
         let now = clock()
         AppLogger.error("Download failed [\(failure.kind.rawValue)]: \(item.videoTitle) — \(failure.message)")
+        var failure = failure
+        var breakerKind: DownloadFailureKind?
 
-        if failure.kind == .environment {
+        if failure.kind == .environment && failure.systemic {
             // The machine is at fault (disk full, volume gone, tool missing),
             // not the video: it stays queued, the breaker holds the queue.
             breaker.recordFailure(.environment, now: now)
@@ -813,27 +993,81 @@ final class DownloadService {
             eventHandler?(.paused(ctx.videoId))
             return false
         }
+        if failure.kind == .environment {
+            // Only THIS video's path is at fault (permission denied, I/O error
+            // on its file, a folder that cannot be created). It is counted
+            // against the video like any transient failure: backoff, then
+            // parked, so it can never sit at the head of the queue and starve
+            // the others (HB-1). It says nothing about the pipeline's health,
+            // so the breaker only gets its probe slot back.
+            failure = DownloadAttemptFailure(kind: .transient, message: failure.message)
+            breakerKind = .permanent
+        }
 
         item.state = .failed(error: failure.message)
         if failure.kind == .corrupt {
             appState?.library.updateVideoDownloadFields(id: ctx.videoId) { $0.downloadProgress = 0 }
         }
-        guard applyFailure(videoId: ctx.videoId, kind: failure.kind, message: failure.message) else {
+        guard applyFailure(videoId: ctx.videoId, kind: failure.kind, message: failure.message, breakerKind: breakerKind) else {
             return true
         }
         eventHandler?(.error(ctx.videoId, failure.message))
         return false
     }
 
+    /// Which attempt budget a failure draws on (LM-10).
+    private enum AttemptBudget {
+        /// transient + corrupt: ONE shared budget, parked after `maxTransientAttempts`.
+        case retries
+        /// permanent: its own count, one re-probe after 30 days, then parked.
+        case permanent
+        /// scheduled (premiere): its own count, safety valve only.
+        case scheduled
+        /// rateLimited, environment, toolOutdated: never park, never consume a budget.
+        case none
+    }
+
+    private static func budget(of kind: DownloadFailureKind) -> AttemptBudget {
+        switch kind {
+        case .transient, .corrupt: return .retries
+        case .permanent: return .permanent
+        case .scheduled: return .scheduled
+        case .rateLimited, .environment, .toolOutdated, .cancelled: return .none
+        }
+    }
+
+    /// Remembers the cause of a failure that draws on a budget, so a change of
+    /// budget starts a fresh count. Failures that never park say nothing here:
+    /// a rate-limit between two transient failures neither resets nor feeds
+    /// the transient count.
+    private func rememberCause(_ kind: DownloadFailureKind, for videoId: UUID) {
+        if Self.budget(of: kind) != .none { lastFailureKind[videoId] = kind }
+    }
+
     /// Counts the attempt, schedules the retry (RetryPolicy), persists it and
     /// feeds the breaker. False when the video is gone.
+    ///
+    /// One counter serves several policies, so it only counts what the policy
+    /// reads (LM-10): the transient/corrupt budget, the permanent re-probe and
+    /// the scheduled probes each start again at 1 when the cause switches from
+    /// one to another (an earlier transient failure cannot cost a permanent one
+    /// its 30-day re-probe), and failures that never park (rate limit, tool,
+    /// environment) leave the count alone (four rate-limit failures cannot park
+    /// the first transient one after the outage).
     @discardableResult
-    private func applyFailure(videoId: UUID, kind: DownloadFailureKind, message: String) -> Bool {
+    private func applyFailure(videoId: UUID, kind: DownloadFailureKind, message: String,
+                              breakerKind: DownloadFailureKind? = nil) -> Bool {
         guard let appState = appState else { return false }
         let now = clock()
-        let attempts = (appState.videoById(videoId)?.attemptCount ?? 0) + 1
-        let next = policy.nextAttempt(kind: kind, attemptCount: attempts, now: now)
-        breaker.recordFailure(kind, now: now)
+        var attempts = appState.videoById(videoId)?.attemptCount ?? 0
+        let budget = Self.budget(of: kind)
+        if budget != .none {
+            if let previous = lastFailureKind[videoId], Self.budget(of: previous) != budget { attempts = 0 }
+            attempts += 1
+            rememberCause(kind, for: videoId)
+        }
+        let next = policy.nextAttempt(kind: kind, attemptCount: max(attempts, 1), now: now)
+        breaker.recordFailure(breakerKind ?? kind, now: now)
         return appState.library.persistDownloadFailed(
             id: videoId, kind: kind.rawValue, message: message,
             attemptCount: attempts, lastAttemptAt: now, nextAttemptAt: next)
@@ -854,11 +1088,11 @@ final class DownloadService {
     /// never creates a directory (a deleted channel folder stays deleted).
     private func cleanupArtifacts(_ ctx: RunContext) async {
         let videosDir = ctx.videosDir, thumbnailPath = ctx.thumbnailPath
-        let uuid8 = ctx.uuid8, roots = [ctx.rootFolder]
+        let uuid8 = ctx.uuid8, ytId = ctx.youtubeVideoId, roots = [ctx.rootFolder]
         let removed = await Task.detached(priority: .utility) { () -> Int in
             var count = 0
             if let names = try? FileManager.default.contentsOfDirectory(atPath: videosDir) {
-                for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: uuid8) {
+                for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: uuid8, youtubeId: ytId) {
                     let path = (videosDir as NSString).appendingPathComponent(name)
                     if LibraryPaths.isSafeToDelete(path: path, roots: roots),
                        (try? FileManager.default.removeItem(atPath: path)) != nil { count += 1 }
@@ -905,6 +1139,7 @@ final class DownloadService {
     private func downloadVideo(item: DownloadQueueItem, ctx: RunContext) async throws {
         guard let appState = appState else { throw DownloadStopped(request: .suspend(reason: "service released")) }
         let library = appState.library
+        let mayLaunch = item.launchGuard.mayLaunch
 
         try checkpoint(item)
         guard let video = appState.videoById(ctx.videoId) else {
@@ -918,7 +1153,7 @@ final class DownloadService {
         var fetchedTitle: String?
         if Self.isPlaceholderTitle(video.title, youtubeId: ctx.youtubeVideoId) {
             item.phase = .fetchingTitle
-            let title = await fetchVideoTitle(videoId: ctx.youtubeVideoId, registry: item.processes)
+            let title = await fetchVideoTitle(videoId: ctx.youtubeVideoId, registry: item.processes, shouldLaunch: mayLaunch)
             try checkpoint(item)
             if !title.isEmpty, title != video.title {
                 fetchedTitle = title
@@ -928,9 +1163,15 @@ final class DownloadService {
 
         // ── Reserve the output path ONCE (D6) ────────────────────────────────
         // adopted in-flight old-scheme file > previously reserved path under
-        // this channel's videos folder > the planned `<id>-<uuid8>.mp4`.
+        // this channel's videos folder > the planned `<id>-<uuid8>.mp4`. The
+        // listing runs off the main actor.
+        let videosDir = ctx.videosDir, uuid8 = ctx.uuid8, ytId = ctx.youtubeVideoId
+        let adopted = await Task.detached(priority: .utility) {
+            OutputNaming.adoptExisting(in: videosDir, uuid8: uuid8, youtubeId: ytId)
+        }.value
+        try checkpoint(item)
         let outputPath: String
-        if let adopted = OutputNaming.adoptExisting(in: ctx.videosDir, uuid8: ctx.uuid8) {
+        if let adopted {
             outputPath = adopted
         } else if !video.localFilePath.isEmpty, LibraryPaths.isPath(video.localFilePath, under: ctx.videosDir) {
             outputPath = video.localFilePath
@@ -957,87 +1198,58 @@ final class DownloadService {
             try FileManager.default.createDirectory(atPath: ctx.videosDir, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(atPath: ctx.thumbsDir, withIntermediateDirectories: true)
         } catch {
-            throw DownloadAttemptFailure(kind: .environment, message: "Cannot create the channel folder: \(error.localizedDescription)")
+            let text = error.localizedDescription
+            throw DownloadAttemptFailure(
+                kind: .environment, message: "Cannot create the channel folder: \(text)",
+                systemic: DownloadFailureClassifier.isSystemicEnvironment(errorLines: [text]))
+        }
+
+        var verdict: MediaValidator.Verdict?
+        let mode = ValidationMode(quality: ctx.quality)
+
+        // ── A finished file is already there (LM-5) ──────────────────────────
+        // The previous run was stopped between "file renamed" and "database
+        // written": validate and finalize it instead of paying a second full
+        // extraction (bot-check exposure; a removed video would park here).
+        if let size = Self.fileSize(atPath: outputPath), size >= MediaValidator.absoluteMinimumBytes {
+            item.phase = .finalizing
+            let known = appState.videoById(ctx.videoId)?.durationSeconds ?? 0
+            let early = try await validateIfConclusive(path: outputPath, item: item,
+                                                   expectedDuration: known > 0 ? known : nil, mode: mode)
+            try checkpoint(item)
+            if let early, early.isValid {
+                AppLogger.info("Finished file already on disk, skipping yt-dlp: \(item.videoTitle)")
+                verdict = early
+            } else {
+                item.phase = .downloading
+            }
         }
 
         // ── Spawn yt-dlp ─────────────────────────────────────────────────────
-        let ytDlp = findYtDlp()
-        let arguments: [String]
-        do {
-            arguments = try YtDlpArguments.download(videoId: ctx.youtubeVideoId, outputPath: outputPath, quality: ctx.quality)
-        } catch {
-            throw DownloadAttemptFailure(kind: .permanent, message: "Invalid video id")
-        }
-        let errorLines = ErrorLineCollector()
-        let progress = ProgressTracker()
-        let inactivityTimeout = downloadInactivityTimeout
-        let generation = item.runGeneration
-        let store = processStore
-        let registry = item.processes
-
-        try checkpoint(item)   // immediately before spawning
-
-        var trackedPid: pid_t?
-        let exitCode: Int32 = await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
-            let once = ExitOnce(cont)
-            let process = ShellRunner.stream(
-                ytDlp, args: arguments,
-                inactivityTimeout: inactivityTimeout,
-                registry: registry
-            ) { [weak self, weak item] line in
-                errorLines.record(line)
-                guard let update = progress.consume(line) else { return }
-                Task { @MainActor in
-                    self?.applyProgress(update, item: item, generation: generation)
-                }
-            } onCompletion: { code in
-                once.resume(code)
-            }
-            // `processIdentifier` of a process that never launched is invalid:
-            // only a running one is tracked (and untracked after the await).
-            if process.isRunning {
-                trackedPid = process.processIdentifier
-                store.track(process, outputPath: outputPath)
-                Self.watchForMissedCompletion(of: process, once: once)
-            }
-            // A stop that arrived while we were spawning: terminate at once.
-            if !item.stopRequest.isNone || !appState.downloadGate.evaluateNow().allowsDownloads {
-                registry.terminateAll()
-            }
-        }
-        if let pid = trackedPid { store.remove(pid: pid) }
-
-        // ── After exit ───────────────────────────────────────────────────────
-        // Past this point only local work remains (probe, thumbnail, write):
-        // for the window-closing grace that counts as finalizing.
-        if exitCode == 0 { item.phase = .finalizing }
-        try checkpoint(item)
-
-        if exitCode != 0 {
-            let lines = errorLines.lines
-            let kind = DownloadFailureClassifier.classify(
-                errorLines: lines, exitCode: exitCode, wasStalled: exitCode == ShellRunner.stalledExitCode)
-            throw DownloadAttemptFailure(kind: kind, message: DownloadFailureClassifier.userMessage(for: kind, errorLines: lines))
-        }
-        guard FileManager.default.fileExists(atPath: outputPath) else {
-            throw DownloadAttemptFailure(kind: .transient, message: "yt-dlp reported success but no file was written")
+        if verdict == nil {
+            verdict = try await runYtDlp(item: item, ctx: ctx, outputPath: outputPath, mode: mode)
         }
 
         // ── Validation (D8) ──────────────────────────────────────────────────
-        try checkpoint(item)   // before ffprobe
-        let current = appState.videoById(ctx.videoId) ?? video
-        let verdict = try await validate(
-            path: outputPath, item: item,
-            expectedDuration: current.durationSeconds > 0 ? current.durationSeconds : nil,
-            mode: ValidationMode(quality: ctx.quality))
+        let checked: MediaValidator.Verdict
+        if let verdict {
+            checked = verdict
+        } else {
+            try checkpoint(item)   // before ffprobe
+            let current = appState.videoById(ctx.videoId) ?? video
+            checked = try await validate(
+                path: outputPath, item: item,
+                expectedDuration: current.durationSeconds > 0 ? current.durationSeconds : nil,
+                mode: mode)
+        }
         try checkpoint(item)
         let duration: Double
-        switch verdict {
+        switch checked {
         case .ok(let probed):
             duration = probed
         case .rejected:
             removeRejectedFile(at: outputPath, ctx: ctx)
-            throw DownloadAttemptFailure(kind: .corrupt, message: verdict.failureMessage ?? "Downloaded file failed validation")
+            throw DownloadAttemptFailure(kind: .corrupt, message: checked.failureMessage ?? "Downloaded file failed validation")
         }
 
         // ── Thumbnail (never fails the download) ─────────────────────────────
@@ -1055,15 +1267,18 @@ final class DownloadService {
             break
         }
         // Remove any leftover sibling thumbnails so the videos folder only
-        // holds videos.
-        for src in ytThumbCandidates where FileManager.default.fileExists(atPath: src) {
+        // holds videos. A failed thumbnail conversion leaves the original as
+        // `<video>.mp4.webp` (LM-4), which is not a thumbnail candidate.
+        let strayThumbnails = ytThumbCandidates + [".jpg", ".webp", ".png"].map { outputPath + $0 }
+        for src in strayThumbnails where FileManager.default.fileExists(atPath: src) {
             try? FileManager.default.removeItem(atPath: src)
         }
         // Fall back to ffmpeg frame extraction only if yt-dlp didn't produce a
         // thumbnail (killable; a failure here is ignored).
         if !FileManager.default.fileExists(atPath: ctx.thumbnailPath) {
             AppLogger.info("Falling back to ffmpeg thumbnail for \(ctx.youtubeVideoId)")
-            await extractThumbnail(videoPath: outputPath, outputPath: ctx.thumbnailPath, registry: item.processes)
+            await extractThumbnail(videoPath: outputPath, outputPath: ctx.thumbnailPath, registry: item.processes,
+                                   shouldLaunch: mayLaunch)
         }
 
         // ── Finalize (D9) ────────────────────────────────────────────────────
@@ -1099,9 +1314,115 @@ final class DownloadService {
         item.state = .completed
         item.phase = .waiting
         lastFinishedAt = clock()
+        lastFailureKind[ctx.videoId] = nil
         breaker.recordSuccess()
         AppLogger.info("Download completed: \(item.videoTitle)")
         eventHandler?(.completed(ctx.videoId))
+        await sweepStaleArtifacts(ctx, keeping: outputPath)
+    }
+
+    /// Spawns yt-dlp for this item and waits for it. Returns nil when the file
+    /// is there and still needs the normal validation, or a verdict when a
+    /// non-zero exit left a COMPLETE, valid file behind (LM-4: a thumbnail
+    /// that could not be converted makes yt-dlp exit 1 after the video itself
+    /// was downloaded and remuxed). Every other ending throws.
+    private func runYtDlp(item: DownloadQueueItem, ctx: RunContext, outputPath: String,
+                          mode: ValidationMode) async throws -> MediaValidator.Verdict? {
+        guard let appState = appState else { throw DownloadStopped(request: .suspend(reason: "service released")) }
+        let ytDlp = findYtDlp()
+        let arguments: [String]
+        do {
+            arguments = try YtDlpArguments.download(videoId: ctx.youtubeVideoId, outputPath: outputPath, quality: ctx.quality)
+        } catch {
+            throw DownloadAttemptFailure(kind: .permanent, message: "Invalid video id")
+        }
+        let errorLines = ErrorLineCollector()
+        let progress = ProgressTracker()
+        let inactivityTimeout = downloadInactivityTimeout
+        let generation = item.runGeneration
+        let store = processStore
+        let registry = item.processes
+        let mayLaunch = item.launchGuard.mayLaunch
+
+        try checkpoint(item)   // immediately before spawning
+
+        var trackedPid: pid_t?
+        let exitCode: Int32 = await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+            let once = ExitOnce(cont)
+            let process = ShellRunner.stream(
+                ytDlp, args: arguments,
+                inactivityTimeout: inactivityTimeout,
+                registry: registry,
+                shouldLaunch: mayLaunch
+            ) { [weak self, weak item] line in
+                errorLines.record(line)
+                guard let update = progress.consume(line) else { return }
+                Task { @MainActor in
+                    self?.applyProgress(update, item: item, generation: generation)
+                }
+            } onCompletion: { code in
+                once.resume(code)
+            }
+            // `processIdentifier` of a process that never launched is invalid:
+            // only a running one is tracked (and untracked after the await).
+            if process.isRunning {
+                trackedPid = process.processIdentifier
+                store.track(process, outputPath: outputPath)
+                Self.watchForMissedCompletion(of: process, once: once)
+            }
+            // A stop that arrived while we were spawning: terminate at once.
+            if !item.stopRequest.isNone || !appState.downloadGate.evaluateNow().allowsDownloads {
+                registry.terminateAll()
+            }
+        }
+        if let pid = trackedPid { store.remove(pid: pid) }
+
+        // ── After exit ───────────────────────────────────────────────────────
+        // Past this point only local work remains (probe, thumbnail, write):
+        // for the window-closing grace that counts as finalizing.
+        if exitCode == 0 { item.phase = .finalizing }
+        try checkpoint(item)
+        if exitCode == ShellRunner.notLaunchedExitCode {
+            // `shouldLaunch` said no but no stop request is on record: the
+            // gate moved first. Nothing ran; wait for the next start.
+            throw DownloadStopped(request: .suspend(reason: "not launched"))
+        }
+
+        if exitCode != 0 {
+            let lines = errorLines.lines
+            let kind = DownloadFailureClassifier.classify(
+                errorLines: lines, exitCode: exitCode, wasStalled: exitCode == ShellRunner.stalledExitCode)
+            var failure = DownloadAttemptFailure(kind: kind, message: DownloadFailureClassifier.userMessage(for: kind, errorLines: lines))
+            // The volume may have been yanked a moment before the unmount
+            // notification: a pause, not the video's failure (LC-6).
+            let rootStillThere = await Self.directoryExists(ctx.rootFolder)
+            if !rootStillThere {
+                failure = DownloadAttemptFailure(kind: .environment, message: "Library folder not found")
+            } else if kind == .environment, !DownloadFailureClassifier.isSystemicEnvironment(errorLines: lines) {
+                // Only this video's path (HB-1): say what the tool said.
+                failure = DownloadAttemptFailure(
+                    kind: .environment,
+                    message: DownloadFailureClassifier.userMessage(for: .transient, errorLines: lines),
+                    systemic: false)
+            }
+            // A complete file at the final path beats the exit code (LM-4).
+            if rootStillThere, !(failure.kind == .environment && failure.systemic),
+               let size = Self.fileSize(atPath: outputPath), size >= MediaValidator.absoluteMinimumBytes {
+                let known = appState.videoById(ctx.videoId)?.durationSeconds ?? 0
+                let rescued = try await validateIfConclusive(path: outputPath, item: item,
+                                                         expectedDuration: known > 0 ? known : nil, mode: mode)
+                try checkpoint(item)
+                if let rescued, rescued.isValid {
+                    AppLogger.info("yt-dlp exited \(exitCode) but the file is complete (\(lines.last ?? "no error text")): \(item.videoTitle)")
+                    return rescued
+                }
+            }
+            throw failure
+        }
+        guard FileManager.default.fileExists(atPath: outputPath) else {
+            throw DownloadAttemptFailure(kind: .transient, message: "yt-dlp reported success but no file was written")
+        }
+        return nil
     }
 
     /// ShellRunner reports completion only after the process exited AND both
@@ -1145,19 +1466,22 @@ final class DownloadService {
 
     /// ffprobe + `MediaValidator` for the item's file. Killable through the
     /// item's registry. A probe that was killed on purpose is a stop, never a
-    /// verdict; a timeout or missing ffprobe is not evidence of a bad file.
+    /// verdict; a timeout is not evidence of a bad file. A MISSING ffprobe
+    /// never fails the download either: the file is judged structurally (size
+    /// and container header), a warning is logged, and the video becomes ready
+    /// as it did in 1.0.37 (SC-8/UP-2).
     private func validate(path: String, item: DownloadQueueItem, expectedDuration: Double?,
                           mode: ValidationMode) async throws -> MediaValidator.Verdict {
         do {
             let output = try await ShellRunner.run(
                 findFfprobe(), args: MediaValidator.ffprobeArguments(for: path),
-                timeout: 15, registry: item.processes)
+                timeout: 15, registry: item.processes, shouldLaunch: item.launchGuard.mayLaunch)
             return MediaValidator.evaluate(ffprobeOutput: Data(output.utf8), expectedDuration: expectedDuration, mode: mode)
         } catch ShellError.nonZeroExit {
             // ffprobe could not read the file: that IS a rejection.
             return MediaValidator.evaluate(ffprobeOutput: nil, expectedDuration: expectedDuration, mode: mode)
         } catch ShellError.launchFailed {
-            throw DownloadAttemptFailure(kind: .environment, message: "ffprobe could not be launched. Check Settings → Dependencies.")
+            return structuralVerdict(path: path, expectedDuration: expectedDuration)
         } catch ShellError.timedOut {
             throw DownloadAttemptFailure(kind: .transient, message: "Could not verify the downloaded file (ffprobe timed out).")
         } catch {
@@ -1169,19 +1493,54 @@ final class DownloadService {
         }
     }
 
-    /// ffprobe for adoption (not tied to an item). nil = inconclusive.
+    /// `validate` for callers that can live without a verdict (a file found
+    /// before spawning, a file left by a failed exit): nil when ffprobe was
+    /// inconclusive (timeout, interruption). A stop request still throws.
+    private func validateIfConclusive(path: String, item: DownloadQueueItem, expectedDuration: Double?,
+                                      mode: ValidationMode) async throws -> MediaValidator.Verdict? {
+        do {
+            return try await validate(path: path, item: item, expectedDuration: expectedDuration, mode: mode)
+        } catch let stopped as DownloadStopped {
+            throw stopped
+        } catch {
+            return nil
+        }
+    }
+
+    /// ffprobe for adoption (not tied to an item). nil = inconclusive. Runs at
+    /// background QoS through the service registry, so the player opening
+    /// kills it and a stop that already happened prevents the launch.
     private func probe(path: String, registry: ProcessRegistry, expectedDuration: Double?,
                        mode: ValidationMode) async -> MediaValidator.Verdict? {
         do {
             let output = try await ShellRunner.run(
                 findFfprobe(), args: MediaValidator.ffprobeArguments(for: path),
-                timeout: 15, registry: registry)
+                timeout: 15, registry: registry, background: true, shouldLaunch: helperGuard.mayLaunch)
             return MediaValidator.evaluate(ffprobeOutput: Data(output.utf8), expectedDuration: expectedDuration, mode: mode)
         } catch ShellError.nonZeroExit {
             return MediaValidator.evaluate(ffprobeOutput: nil, expectedDuration: expectedDuration, mode: mode)
+        } catch ShellError.launchFailed {
+            return structuralVerdict(path: path, expectedDuration: expectedDuration)
         } catch {
             return nil
         }
+    }
+
+    /// The no-ffprobe verdict: size + container header of the file itself.
+    private func structuralVerdict(path: String, expectedDuration: Double?) -> MediaValidator.Verdict {
+        if !loggedMissingFfprobe {
+            loggedMissingFfprobe = true
+            AppLogger.error("ffprobe is not installed: downloads are checked by size and file header only. Install ffmpeg with ffprobe (brew install ffmpeg) for full validation.")
+        }
+        guard let size = Self.fileSize(atPath: path) else {
+            return .rejected(.unreadable(detail: "file is missing"))
+        }
+        var head = Data()
+        if let handle = FileHandle(forReadingAtPath: path) {
+            head = handle.readData(ofLength: 16)
+            try? handle.close()
+        }
+        return MediaValidator.structuralVerdict(head: head, fileSize: size, expectedDuration: expectedDuration)
     }
 
     /// Deletes a file that failed validation, plus zero-byte leftovers of the
@@ -1191,13 +1550,34 @@ final class DownloadService {
             try? FileManager.default.removeItem(atPath: path)
         }
         if let names = try? FileManager.default.contentsOfDirectory(atPath: ctx.videosDir) {
-            for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: ctx.uuid8) {
+            for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: ctx.uuid8, youtubeId: ctx.youtubeVideoId) {
                 let leftover = (ctx.videosDir as NSString).appendingPathComponent(name)
                 if Self.fileSize(atPath: leftover) == 0, LibraryPaths.isSafeToDelete(path: leftover, roots: [ctx.rootFolder]) {
                     try? FileManager.default.removeItem(atPath: leftover)
                 }
             }
         }
+    }
+
+    /// After a success: removes the PARTIAL artefacts the finished download
+    /// left or orphaned, e.g. the `.fNNN.*.part` of an earlier title's base
+    /// that 1.0.37 could leave next to the one we resumed (UP-3). Never the
+    /// final file, a thumbnail, a finished `.mp4` or another video's file.
+    private func sweepStaleArtifacts(_ ctx: RunContext, keeping finalPath: String) async {
+        let videosDir = ctx.videosDir, uuid8 = ctx.uuid8, ytId = ctx.youtubeVideoId
+        let roots = [ctx.rootFolder]
+        let keepName = (finalPath as NSString).lastPathComponent
+        let removed = await Task.detached(priority: .utility) { () -> Int in
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: videosDir) else { return 0 }
+            var count = 0
+            for name in OutputNaming.staleArtifactNames(in: names, uuid8: uuid8, youtubeId: ytId, keepingFinalFileName: keepName) {
+                let path = (videosDir as NSString).appendingPathComponent(name)
+                if LibraryPaths.isSafeToDelete(path: path, roots: roots),
+                   (try? FileManager.default.removeItem(atPath: path)) != nil { count += 1 }
+            }
+            return count
+        }.value
+        if removed > 0 { AppLogger.info("Removed \(removed) leftover partial file(s) of a finished download") }
     }
 
     private nonisolated static func fileSize(atPath path: String) -> Int64? {
@@ -1207,15 +1587,29 @@ final class DownloadService {
         return size.int64Value
     }
 
+    private nonisolated static func directoryExists(_ path: String) async -> Bool {
+        await Task.detached(priority: .utility) { () -> Bool in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }.value
+    }
+
     // MARK: - Deferred success write
 
+    /// Retries the failed success writes after each delay in
+    /// `finalizationRetryDelays`, then keeps retrying at the LAST delay until
+    /// every write has landed: a database that is healthy again an hour later
+    /// must still get its rows fixed without a relaunch (LM-8).
     private func scheduleFinalizationRetry() {
         guard finalizationRetryTask == nil else { return }
-        let delays = finalizationRetryDelays
+        let delays = finalizationRetryDelays.isEmpty ? [30] : finalizationRetryDelays
         finalizationRetryTask = Task { [weak self] in
-            for delay in delays {
+            var index = 0
+            while !Task.isCancelled {
+                let delay = delays[min(index, delays.count - 1)]
+                index += 1
                 try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 await self.retryPendingFinalizations()
                 if self.pendingFinalizations.isEmpty { break }
             }
@@ -1260,31 +1654,34 @@ final class DownloadService {
     private var cachedFfprobePath: String?
     private var cachedFfmpegPath: String?
 
+    // A tool that was not found is NOT cached: installing it later (ffprobe
+    // next to an existing ffmpeg, a fresh `brew install`) must be noticed by
+    // the next spawn without a relaunch.
     private func findYtDlp() -> String {
         if let override = toolOverrides.ytDlp { return override }
-        if let cached = cachedYtDlpPath { return cached }
-        let fallback = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "yt-dlp"
-        cachedYtDlpPath = fallback
-        return fallback
+        if let cached = cachedYtDlpPath, FileManager.default.isExecutableFile(atPath: cached) { return cached }
+        guard let found = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return "yt-dlp" }
+        cachedYtDlpPath = found
+        return found
     }
 
     private func findFfprobe() -> String {
         if let override = toolOverrides.ffprobe { return override }
-        if let cached = cachedFfprobePath { return cached }
-        let fallback = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "ffprobe"
-        cachedFfprobePath = fallback
-        return fallback
+        if let cached = cachedFfprobePath, FileManager.default.isExecutableFile(atPath: cached) { return cached }
+        guard let found = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return "ffprobe" }
+        cachedFfprobePath = found
+        return found
     }
 
     private func findFfmpeg() -> String {
         if let override = toolOverrides.ffmpeg { return override }
-        if let cached = cachedFfmpegPath { return cached }
-        let fallback = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "ffmpeg"
-        cachedFfmpegPath = fallback
-        return fallback
+        if let cached = cachedFfmpegPath, FileManager.default.isExecutableFile(atPath: cached) { return cached }
+        guard let found = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return "ffmpeg" }
+        cachedFfmpegPath = found
+        return found
     }
 
     /// Resolves yt-dlp / ffprobe / ffmpeg through `which` so non-standard
@@ -1295,7 +1692,7 @@ final class DownloadService {
             "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp",
         ])
         cachedFfprobePath = await ShellRunner.resolveBinary("ffprobe", fallbacks: [
-            "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe",
+            "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe",
         ])
         cachedFfmpegPath = await ShellRunner.resolveBinary("ffmpeg", fallbacks: [
             "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg",
@@ -1306,18 +1703,22 @@ final class DownloadService {
     /// arguments as `ThumbnailService.extract` (seek 1 s so sub-5-second clips
     /// work); inlined here because that type's spawn cannot be registered.
     /// Failure is ignored: a missing thumbnail never fails a download.
-    private func extractThumbnail(videoPath: String, outputPath: String, registry: ProcessRegistry) async {
+    private func extractThumbnail(videoPath: String, outputPath: String, registry: ProcessRegistry,
+                                  shouldLaunch: @escaping @Sendable () -> Bool, background: Bool = false) async {
         _ = try? await ShellRunner.run(findFfmpeg(), args: [
             "-y", "-i", videoPath, "-ss", "1", "-vframes", "1", "-q:v", "2", outputPath,
-        ], timeout: 30, registry: registry)
+        ], timeout: 30, registry: registry, background: background, shouldLaunch: shouldLaunch)
     }
 
     /// Fetches the YouTube video title without downloading any video data.
     /// Returns "" on failure (or when stopped) so callers fall back to the
-    /// existing title. Killable through `registry`.
-    private func fetchVideoTitle(videoId: String, registry: ProcessRegistry) async -> String {
+    /// existing title. Killable through `registry`; never launched once a stop
+    /// was requested (`shouldLaunch`).
+    private func fetchVideoTitle(videoId: String, registry: ProcessRegistry,
+                                 shouldLaunch: @escaping @Sendable () -> Bool) async -> String {
         guard let args = try? YtDlpArguments.title(videoId: videoId) else { return "" }
-        let output = try? await ShellRunner.run(findYtDlp(), args: args, timeout: 90, registry: registry)
+        let output = try? await ShellRunner.run(findYtDlp(), args: args, timeout: 90, registry: registry,
+                                                shouldLaunch: shouldLaunch)
         let raw = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // yt-dlp outputs "NA" when a field is unavailable
         guard !raw.isEmpty, raw != "NA" else { return "" }

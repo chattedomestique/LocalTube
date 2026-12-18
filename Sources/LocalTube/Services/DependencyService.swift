@@ -7,12 +7,17 @@ struct DependencyStatus: Sendable, Equatable {
     var python3: Bool = false
     var ytDlp: Bool = false
     var ffmpeg: Bool = false
-    /// Informational: ships with ffmpeg on Homebrew. The engine tolerates a
-    /// missing ffprobe (validation is skipped, a file is never deleted for it),
-    /// so it never blocks downloads.
+    /// Recommended, not required: ships with ffmpeg on Homebrew. Without it the
+    /// engine validates downloads structurally (size + container header, see
+    /// `MediaValidator.structuralVerdict`), logs a warning and still marks the
+    /// video ready, as 1.0.37 did. It never blocks or fails a download.
     var ffprobe: Bool = false
 
     var allSatisfied: Bool { python3 && ytDlp && ffmpeg }
+
+    /// Tools worth installing but not needed to download (shown as a warning,
+    /// never as "missing", never part of the gate).
+    var recommendedMissingNames: [String] { ffprobe ? [] : ["ffprobe"] }
 
     var missingNames: [String] {
         var missing: [String] = []
@@ -29,7 +34,7 @@ struct DependencyStatus: Sendable, Equatable {
     ///  * `.missing` lists ONLY tools the pipeline cannot run without:
     ///    yt-dlp and ffmpeg. Never python3 (a standalone yt-dlp does not need
     ///    it and a Mac without it would otherwise never download), never
-    ///    ffprobe (optional) and never anything cosmetic.
+    ///    ffprobe (recommended, see `ffprobe`) and never anything cosmetic.
     func gateHealth(checked: Bool) -> DependencyHealth {
         guard checked else { return .unknown }
         var missing: [String] = []
@@ -149,6 +154,9 @@ final class DependencyService {
             await installBrewPackage("ffmpeg", brewPath: brewPath)
         }
 
+        // A tool that was missing a moment ago is installed now: forget any
+        // cached lookup so the next spawn finds it.
+        ShellRunner.clearBinaryCache()
         await checkAll()
     }
 

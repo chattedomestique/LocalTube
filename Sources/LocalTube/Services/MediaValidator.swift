@@ -8,8 +8,11 @@ import Foundation
 //
 // `MediaValidator` is a pure verdict over ffprobe's JSON (PLAN D8). It is
 // deliberately lenient: a false reject loses a video the family wanted, so
-// there is no tail-decode pass and no tight duration tolerance. The engine
-// runs ffprobe (see `ffprobeArguments(for:)`) and feeds the output in.
+// there is no tail-decode pass and no tight duration tolerance, and a valid
+// 1-second clip is a video (LM-7). The engine runs ffprobe (see
+// `ffprobeArguments(for:)`) and feeds the output in. When ffprobe is not
+// installed at all the engine falls back to `structuralVerdict`: size and
+// container header only (SC-8/UP-2), exactly as lenient as 1.0.37 was.
 
 /// What the file is expected to contain.
 enum ValidationMode: Sendable, Equatable {
@@ -88,10 +91,19 @@ extension MediaProbe {
 
 enum MediaValidator {
 
-    /// Below this a file cannot be a real video.
+    /// A file this big needs no further size plausibility check.
     static let minimumBytes: Int64 = 64 * 1024
-    /// Anything at or under this is a stub, not a video.
-    static let minimumDuration: Double = 1.0
+    /// Below this nothing can be a media file (an ftyp box plus a moov box
+    /// alone is bigger). The only size rule for a file ffprobe cannot judge.
+    static let absoluteMinimumBytes: Int64 = 1024
+    /// A file between `absoluteMinimumBytes` and `minimumBytes` is a real
+    /// (just very short) video when it holds at least this many bytes per
+    /// second of its own duration: ~32 kbit/s, below the lightest audio
+    /// stream YouTube serves. Probed real clips: 1.2 s 360p = 33 KB/s, 2 s
+    /// 180p = 8.5 KB/s, 3 s audio-only = 16 KB/s.
+    static let minimumBytesPerSecond: Double = 4_000
+    /// Anything shorter than this is a stub, not a video.
+    static let minimumDuration: Double = 0.5
     /// A download shorter than this fraction of the expected duration is
     /// treated as truncated (when the expected duration is known).
     static let minimumDurationRatio: Double = 0.5
@@ -138,9 +150,9 @@ enum MediaValidator {
     }
 
     /// The verdict, applying PLAN D8 in this order: size, container, video
-    /// stream, duration.
+    /// stream, duration, then (small files only) size against duration.
     static func evaluate(probe: MediaProbe, expectedDuration: Double?, mode: ValidationMode) -> Verdict {
-        if let size = probe.sizeBytes, size < minimumBytes {
+        if let size = probe.sizeBytes, size < absoluteMinimumBytes {
             return .rejected(.tooSmall(bytes: size))
         }
         guard isMP4Family(formatName: probe.formatName) else {
@@ -149,8 +161,13 @@ enum MediaValidator {
         if mode == .video && !probe.hasVideoStream {
             return .rejected(.noVideoStream)
         }
-        guard let duration = probe.duration, duration.isFinite, duration > minimumDuration else {
+        guard let duration = probe.duration, duration.isFinite, duration >= minimumDuration else {
             return .rejected(.invalidDuration)
+        }
+        // A small file is only a truncated stub when it is implausibly small
+        // for the length it claims (LM-7: short clips are valid and small).
+        if let size = probe.sizeBytes, size < minimumBytes, Double(size) < duration * minimumBytesPerSecond {
+            return .rejected(.tooSmall(bytes: size))
         }
         if let expected = expectedDuration, expected.isFinite, expected > 0,
            duration < expected * minimumDurationRatio {
@@ -172,6 +189,24 @@ enum MediaValidator {
         } catch {
             return .rejected(.unreadable(detail: "ffprobe output was not understood"))
         }
+    }
+
+    /// The verdict when ffprobe cannot be launched at all (not installed): a
+    /// file is accepted when it is non-trivially sized and starts like an MP4
+    /// (`ftyp` box at bytes 4-8) or a WebM/Matroska file (EBML `1A 45 DF A3`).
+    /// Nothing can be said about duration, so the expected one (or 0, as
+    /// 1.0.37 stored) is carried. Never deletes anything: a missing tool is not
+    /// evidence of a bad file.
+    static func structuralVerdict(head: Data, fileSize: Int64, expectedDuration: Double?) -> Verdict {
+        if fileSize < absoluteMinimumBytes { return .rejected(.tooSmall(bytes: fileSize)) }
+        let b = [UInt8](head.prefix(12))
+        let isMP4 = b.count >= 8 && b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70   // "ftyp"
+        let isMatroska = b.count >= 4 && b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3
+        guard isMP4 || isMatroska else {
+            return .rejected(.wrongContainer(name: "unrecognised file header"))
+        }
+        let expected = expectedDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
+        return .ok(duration: expected)
     }
 
     /// ffprobe's `format_name` lists the demuxer family, e.g.

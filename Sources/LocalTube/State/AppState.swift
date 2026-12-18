@@ -104,7 +104,19 @@ final class AppState {
 
     // MARK: - Downloads
 
-    var downloadQueue: [DownloadQueueItem] = []
+    /// Any change to the queue (enqueue, retry, trim) tells the shell so it can
+    /// re-evaluate keep-awake: a queue that grows while the window is closed
+    /// would otherwise let the Mac idle-sleep through the night (SC-1, RE-1).
+    var downloadQueue: [DownloadQueueItem] = [] {
+        didSet { queueMayHaveChanged() }
+    }
+
+    /// Fired (main actor) whenever the queue may have grown or shrunk: after
+    /// enqueue / requeue / sync / verify paths and on every queue mutation.
+    /// The shell evaluates `KeepAwakePolicy` here. Cheap and idempotent.
+    @ObservationIgnored var onQueueMayHaveChanged: (@MainActor () -> Void)?
+
+    func queueMayHaveChanged() { onQueueMayHaveChanged?() }
 
     // MARK: - Settings
 
@@ -153,6 +165,40 @@ final class AppState {
     @ObservationIgnored private var autoSyncRunning = false
     /// What the most recent sync did (log / diagnostics / tests).
     private(set) var lastSyncPlanSummary: String?
+
+    /// A library verify postponed because a video was being watched (RA-5);
+    /// replayed through `onDeferredVerifyReady` when watching ends.
+    private(set) var verifyDeferred = false
+    /// The shell runs its verify + UI refresh here (set by AppDelegate).
+    @ObservationIgnored var onDeferredVerifyReady: (@MainActor () -> Void)?
+
+    // MARK: Periodic work driven by the gate heartbeat
+    //
+    // All of it is cheap to decide (a few comparisons) and rate-limited, so it
+    // can hang off a 60 s timer: the staleness catch-up for the automatic
+    // check, the in-window retry of failed downloads and the re-check of
+    // missing tools. Times come from the gate's clock so tests control them.
+
+    /// When the last automatic sweep started (any reason).
+    @ObservationIgnored private var lastAutoSweepAt: Date?
+    /// Catch-up sweeps in a row that did not clear staleness (backoff).
+    @ObservationIgnored private var staleAttemptStreak = 0
+    @ObservationIgnored private var lastRetryTickAt: Date?
+    @ObservationIgnored private var lastDependencyRecheckAt: Date?
+    @ObservationIgnored private var dependencyRecheckRunning = false
+    @ObservationIgnored var lastWakeAt: Date?
+    /// Seconds after a wake before the catch-up sweep may run (network settle).
+    @ObservationIgnored var wakeSettleSeconds: TimeInterval = AutoCheckPolicy.wakeSettleSeconds
+    /// Test seam: replaces `dependencyService.checkAll()` in the re-check.
+    @ObservationIgnored var dependencyRechecker: (@MainActor () async -> DependencyStatus)?
+    /// Test seam: replaces the filesystem probe behind `probeLibraryFolderAvailability`.
+    @ObservationIgnored var libraryAvailabilityProbe: (@Sendable (_ settings: AppSettings) -> Bool)?
+    @ObservationIgnored private var libraryProbeInFlight = false
+
+    /// Admin session = the PIN-gated Admin shell or the inline edit layer. The
+    /// same rule as `BridgeAuthorization`; the main-menu commands use it so the
+    /// menu cannot do what the bridge refuses (BA-4).
+    var isAdminSession: Bool { appMode == .editor || isEditing }
 
     // Test seams: the real implementations spawn yt-dlp.
     @ObservationIgnored var channelListFetcher: (@Sendable (_ youtubeChannelId: String, _ limit: Int?, _ timeout: TimeInterval) async throws -> [ChannelSyncEntry])?
@@ -219,6 +265,12 @@ final class AppState {
             }
             self.onGateVerdictChanged?(old, new)
         }
+        // The player opened but the verdict did not change (the published one
+        // lagged): kill anything running all the same (SC-11).
+        downloadGate.onPlayerAppeared = { [weak self] in
+            self?.downloadService.gateStateDidChange(from: .pausedWatching, to: .pausedWatching)
+        }
+        downloadGate.onHeartbeat = { [weak self] in self?.gateHeartbeat() }
         library.undoManager = undoManager
     }
 
@@ -229,8 +281,16 @@ final class AppState {
     /// Library database error from launch, if any (nil = healthy).
     var libraryLoadError: String? { library.loadError }
 
+    /// The library loaded completely. A partial or failed load must never feed
+    /// sync or the download queue: a channel whose videos did not load looks
+    /// like a first sync and would re-download everything under new ids (LC-8).
+    var libraryIsHealthy: Bool { library.hasLoaded && library.loadError == nil }
+
     /// Re-checks whether the configured download folder is reachable and
-    /// updates `libraryFolderAvailable`. Returns the new value.
+    /// updates `libraryFolderAvailable`. Returns the new value. The check is a
+    /// synchronous stat: launch / bridge callers only. Timers and observers use
+    /// `probeLibraryFolderAvailability()`, which keeps the stat off the main
+    /// actor (a stalled SMB/NFS share must not freeze the UI).
     @discardableResult
     func refreshLibraryFolderAvailability() -> Bool {
         let available: Bool
@@ -239,14 +299,48 @@ final class AppState {
         } else {
             available = SettingsService.isDownloadFolderAvailable(settings)
         }
-        if available != libraryFolderAvailable {
+        applyLibraryAvailability(available)
+        return available
+    }
+
+    /// Same as `refreshLibraryFolderAvailability`, but the stat runs on a
+    /// background thread. `changed` is relative to the state when the answer
+    /// arrives, so a concurrent synchronous refresh (the bridge's Retry button)
+    /// is not reported twice. Only one probe is in flight at a time: a hung
+    /// share does not pile up threads, callers just see the last known value.
+    func probeLibraryFolderAvailability() async -> (available: Bool, changed: Bool) {
+        guard !libraryProbeInFlight else { return (libraryFolderAvailable, false) }
+        libraryProbeInFlight = true
+        defer { libraryProbeInFlight = false }
+        let snapshot = settings
+        let probe = libraryAvailabilityProbe
+        let available: Bool
+        if snapshot.downloadFolderPath == nil {
+            available = true
+        } else {
+            available = await Task.detached(priority: .utility) {
+                probe?(snapshot) ?? SettingsService.isDownloadFolderAvailable(snapshot)
+            }.value
+        }
+        // The folder was re-pointed while we looked: the answer is for another path.
+        guard settings.downloadFolderPath == snapshot.downloadFolderPath else {
+            return (libraryFolderAvailable, false)
+        }
+        return (available, applyLibraryAvailability(available))
+    }
+
+    /// Stores the availability, tells the gate (it pauses downloads and kills
+    /// running ones while the folder is gone and reopens when it returns) and
+    /// returns whether the value changed.
+    @discardableResult
+    private func applyLibraryAvailability(_ available: Bool) -> Bool {
+        let changed = available != libraryFolderAvailable
+        if changed {
             AppLogger.info("Library folder availability changed: \(available)")
         }
         libraryFolderAvailable = available
-        // The gate pauses downloads (and kills running ones) while the folder
-        // is gone and reopens when it returns.
         downloadGate.setLibraryAvailable(available)
-        return available
+        return changed
     }
 
     // MARK: - Library Forwarders
@@ -405,9 +499,19 @@ final class AppState {
 
     /// Marks a "ready" video whose file has disappeared as queued again and
     /// puts it back in the download queue. Returns the updated video.
+    ///
+    /// Honours the same holds as every other re-queue path (L12, LC-15): with
+    /// the library folder gone, or after `verify()`/a sweep found so many files
+    /// missing that a swapped volume is the likelier explanation, nothing
+    /// changes state, so a child tapping videos cannot re-download the library
+    /// one tap at a time. Returns nil then.
     @discardableResult
     func markVideoMissing(_ video: Video) async -> Video? {
         guard let v = videoById(video.id), let channel = channelById(v.channelId) else { return nil }
+        guard libraryIsHealthy, libraryFolderAvailable, !missingRequeueHeld else {
+            AppLogger.info("Video file missing but not re-queued (library unavailable or mass-missing hold): \(v.title)")
+            return nil
+        }
         AppLogger.info("Video file missing, re-queueing: \(v.title)")
         // Column-scoped, ordered write on the CURRENT stored copy.
         guard library.persistDownloadQueued(id: v.id, keepProgress: false),
@@ -436,8 +540,23 @@ final class AppState {
     // editing-model design (EDITING_MODEL.md) where editing is a
     // deliberate context the parent enters and leaves on purpose.
 
+    /// Shows the PIN prompt for the Admin shell. Always resets the pending
+    /// intent: a cancelled "Edit" prompt must not turn a later Admin request
+    /// into the edit layer (BA-6).
     func requestEditorMode() {
+        pendingPinAction = .admin
         showPINEntry = true
+    }
+
+    /// The shell's (menu) way into Admin, identical to the bridge's
+    /// `requestEditorMode` message: a parent already in the edit layer is
+    /// promoted without a second PIN, anyone else gets the prompt.
+    func requestAdminFromShell() {
+        if isEditing {
+            enterEditorMode()
+        } else {
+            requestEditorMode()
+        }
     }
 
     func enterEditorMode() {
@@ -491,6 +610,12 @@ final class AppState {
     /// the download service in ONE bulk enqueue (PS-08, L15).
     func syncChannel(_ channel: Channel) async {
         guard let ytId = channel.youtubeChannelId, !ytId.isEmpty else { return }
+        // A partial load leaves some channels without their videos: they would
+        // look like a first sync and every listed video would be "new" (LC-8).
+        guard libraryIsHealthy else {
+            AppLogger.info("syncChannel: \(channel.displayName) skipped — the library did not load completely")
+            return
+        }
         guard !syncingChannelIds.contains(channel.id) else {
             AppLogger.info("syncChannel: \(channel.displayName) already syncing — ignoring")
             return
@@ -502,21 +627,49 @@ final class AppState {
         defer {
             syncingChannelIds.remove(channel.id)
             NotificationCenter.default.post(name: .channelSyncStateChanged, object: nil)
+            // New videos may have been queued: keep-awake must see them.
+            queueMayHaveChanged()
         }
 
         // A channel with no videos is listed from scratch: allow it far longer.
+        // Every later sync lists only the newest uploads (SY-1).
         let isFirstSync = videosForChannel(channel.id).isEmpty
-        let timeout = isFirstSync ? ChannelSyncService.firstSyncTimeout : ChannelSyncService.defaultTimeout
+        let lastSynced = channelById(channel.id)?.lastSyncedAt ?? channel.lastSyncedAt
+        let limit = AutoCheckPolicy.listingLimit(
+            isFirstSync: isFirstSync, lastSyncedAt: lastSynced, now: downloadGate.now)
+        let timeout = limit == nil ? ChannelSyncService.firstSyncTimeout : ChannelSyncService.defaultTimeout
 
         // Fetch video list from YouTube — store the failure reason on the
         // channel so the UI shows a banner instead of silently doing nothing.
         let entries: [ChannelSyncEntry]
         do {
-            if let fetch = channelListFetcher {
-                entries = try await fetch(ytId, nil, timeout)
-            } else {
-                entries = try await ChannelSyncService.fetchVideoList(youtubeChannelId: ytId, limit: nil, timeout: timeout)
+            var listed = try await fetchListing(youtubeChannelId: ytId, limit: limit, timeout: timeout)
+            // A capped listing in which nothing is known may have cut off new
+            // uploads (a long absence, a bulk upload): list the whole channel.
+            if let limit, listed.count >= limit {
+                let known = Set(videosForChannel(channel.id).map { $0.youtubeVideoId })
+                let channelId = channel.id
+                let sawKnown = listed.contains {
+                    known.contains($0.videoId) || library.isExcluded(channelId: channelId, youtubeVideoId: $0.videoId)
+                }
+                if !sawKnown {
+                    AppLogger.info("syncChannel: \(channel.displayName) — capped listing has nothing known, listing everything")
+                    listed = try await fetchListing(youtubeChannelId: ytId, limit: nil,
+                                                    timeout: ChannelSyncService.firstSyncTimeout)
+                }
             }
+            entries = listed
+        } catch ShellError.cancelled {
+            // yt-dlp was stopped on purpose (the player opened): not a sync
+            // failure. No error on the channel, no toast; the sweep is replayed
+            // when watching ends.
+            deferredAutoSyncReason = deferredAutoSyncReason ?? "sync of \(channel.displayName) was interrupted"
+            AppLogger.info("syncChannel: \(channel.displayName) interrupted — will be replayed")
+            return
+        } catch is CancellationError {
+            deferredAutoSyncReason = deferredAutoSyncReason ?? "sync of \(channel.displayName) was interrupted"
+            AppLogger.info("syncChannel: \(channel.displayName) cancelled — will be replayed")
+            return
         } catch {
             let msg = error.localizedDescription
             AppLogger.error("ChannelSyncService: \(msg)")
@@ -535,8 +688,9 @@ final class AppState {
         guard let idx = channels.firstIndex(where: { $0.id == channel.id }) else { return }
 
         // Success — clear any prior error and stamp lastSyncedAt. Direct field
-        // write (no undo entry) + ordered column-scoped persist.
-        let now = Date()
+        // write (no undo entry) + ordered column-scoped persist. The gate's
+        // clock is the wall clock in the app; tests drive it.
+        let now = downloadGate.now
         channels[idx].lastSyncedAt = now
         channels[idx].lastSyncError = nil
         let channelId = channel.id
@@ -597,6 +751,14 @@ final class AppState {
         }
     }
 
+    /// One yt-dlp listing (or the test seam's answer).
+    private func fetchListing(youtubeChannelId: String, limit: Int?, timeout: TimeInterval) async throws -> [ChannelSyncEntry] {
+        if let fetch = channelListFetcher {
+            return try await fetch(youtubeChannelId, limit, timeout)
+        }
+        return try await ChannelSyncService.fetchVideoList(youtubeChannelId: youtubeChannelId, limit: limit, timeout: timeout)
+    }
+
     /// Re-queues a channel's videos whose file is missing on disk and, via the
     /// download service's retry policy, failed videos that are due. Returns
     /// how many were re-queued.
@@ -611,7 +773,7 @@ final class AppState {
     ///    count can include videos of other channels that were due.
     @discardableResult
     func requeueMissingAndFailed(in channel: Channel) async -> Int {
-        guard libraryFolderAvailable,
+        guard libraryIsHealthy, libraryFolderAvailable,
               let root = settings.downloadFolderPath,
               SettingsService.isDirectory(atPath: root) else { return 0 }
         var count = 0
@@ -631,6 +793,12 @@ final class AppState {
             if !missingIds.isEmpty {
                 if LibraryMaintenanceService.shouldHoldRequeue(missing: missingIds.count, ready: readyPaths.count) {
                     AppLogger.error("\(channel.displayName): \(missingIds.count) of \(readyPaths.count) ready files missing — not re-queueing (library volume changed?)")
+                } else if await libraryLooksSwapped(root: root, knownRoots: knownRoots) {
+                    // Each small channel looked fine on its own, but the library
+                    // as a whole is mostly gone: a swapped / emptied volume.
+                    // Hold exactly like verify() does, for every path (MM-1).
+                    missingRequeueHeld = true
+                    AppLogger.error("\(channel.displayName): the library as a whole is missing too many files — not re-queueing (library volume changed?)")
                 } else {
                     var requeue: [Video] = []
                     for id in missingIds {
@@ -651,6 +819,19 @@ final class AppState {
         return count
     }
 
+    /// Library-wide version of the mass-missing test: stats every ready video
+    /// (off the main actor) and applies the same limit as `verify()`. Only
+    /// asked when a channel already has a missing file, so a healthy library
+    /// never pays for it.
+    private func libraryLooksSwapped(root: String, knownRoots: [String]) async -> Bool {
+        let stored = library.allVideos.filter { $0.downloadState == .ready }.map { $0.localFilePath }
+        guard !stored.isEmpty else { return false }
+        let missing: Int = await Task.detached(priority: .utility) {
+            stored.filter { !LibraryMaintenanceService.fileExists(forStored: $0, currentRoot: root, knownRoots: knownRoots) }.count
+        }.value
+        return LibraryMaintenanceService.shouldHoldRequeue(missing: missing, ready: stored.count)
+    }
+
     /// Checks every source channel for newly uploaded videos, one at a time
     /// so we never spawn a burst of yt-dlp processes. Each `syncChannel` adds
     /// just the new videos, enqueues their downloads, and posts
@@ -662,6 +843,10 @@ final class AppState {
     /// check is repeated between channels, so a video started mid-sweep stops
     /// the sweep after the channel in flight.
     func autoSyncSourceChannels(reason: String) async {
+        guard libraryIsHealthy else {
+            AppLogger.info("Auto-sync (\(reason)) skipped: the library did not load completely")
+            return
+        }
         guard libraryFolderAvailable else {
             AppLogger.info("Auto-sync (\(reason)) skipped: library folder unavailable")
             return
@@ -675,13 +860,23 @@ final class AppState {
             AppLogger.info("Auto-sync (\(reason)) skipped: a sweep is already running")
             return
         }
-        let sources = channels.filter { $0.type == .source && $0.youtubeChannelId?.isEmpty == false }
+        // Without yt-dlp every listing fails and stamps an error on every
+        // channel; the dependency re-check restarts the check once it is back.
+        if case .missing(let tools) = downloadGate.inputs.dependencies, tools.contains("yt-dlp") {
+            AppLogger.info("Auto-sync (\(reason)) skipped: yt-dlp is missing")
+            return
+        }
+        let sources = autoSyncSources
         guard !sources.isEmpty else {
             AppLogger.info("Auto-sync (\(reason)): no source channels")
             return
         }
         autoSyncRunning = true
-        defer { autoSyncRunning = false }
+        lastAutoSweepAt = downloadGate.now
+        defer {
+            autoSyncRunning = false
+            queueMayHaveChanged()
+        }
         deferredAutoSyncReason = nil
         AppLogger.info("Auto-sync (\(reason)): checking \(sources.count) source channel(s) for new uploads")
         for channel in sources {
@@ -697,19 +892,182 @@ final class AppState {
     }
 
     /// Replays work that was postponed while a video was being watched: the
-    /// auto-sync sweep and thumbnail regeneration. Call it when the player
-    /// closes / the watching grace ends. `setup()` already calls it when the
-    /// gate leaves "watching"; calling it again, or while still watching, is
-    /// harmless (it does nothing).
+    /// auto-sync sweep, a library verify and thumbnail regeneration. Call it
+    /// when the player closes / the watching grace ends. `setup()` already
+    /// calls it when the gate leaves "watching"; calling it again, or while
+    /// still watching, is harmless (it does nothing).
     func resumeDeferredWork() {
         guard !downloadGate.isWatching else { return }
         maintenance.resumeDeferredWork()
+        if verifyDeferred {
+            verifyDeferred = false
+            onDeferredVerifyReady?()
+        }
         if let reason = deferredAutoSyncReason {
             deferredAutoSyncReason = nil
             Task { [weak self] in
                 await self?.autoSyncSourceChannels(reason: "after playback — \(reason)")
             }
         }
+    }
+
+    /// The shell wanted to verify the library while a video was being watched:
+    /// remember it and run it when watching ends (RA-5).
+    func deferVerifyUntilIdle() {
+        verifyDeferred = true
+        AppLogger.info("Library verify deferred: a video is being watched")
+    }
+
+    // MARK: - Automatic check scheduling (AC-3)
+    //
+    // The nightly check is triggered by the window's opening edge, but a Mac
+    // that sleeps through the window, a disabled schedule or an unreachable
+    // library would lose it. The staleness catch-up below runs from wake, the
+    // day rolling over and the gate heartbeat, so a source channel is never
+    // left unchecked for much more than a day. Class B work: allowed at any
+    // hour, never while a video is being watched.
+
+    /// Source channels the automatic check covers.
+    private var autoSyncSources: [Channel] {
+        channels.filter { $0.type == .source && $0.youtubeChannelId?.isEmpty == false }
+    }
+
+    /// The download window opened (the gate's schedule edge, whatever else
+    /// holds the gate): retry due failures across ALL channels (a library with
+    /// only custom channels has no sync to piggy-back on, LC-3) and run the
+    /// check for new videos. The sweep defers itself while a video plays.
+    func windowDidOpen() async {
+        guard libraryIsHealthy else {
+            AppLogger.info("Download window opened: the library did not load completely — nothing to do")
+            return
+        }
+        await requeueDueFailures()
+        await autoSyncSourceChannels(reason: "download window opened")
+        queueMayHaveChanged()
+    }
+
+    /// Re-queues every failed video whose retry is due (any channel kind). The
+    /// gate decides whether it actually starts. Returns how many were queued.
+    @discardableResult
+    func requeueDueFailures() async -> Int {
+        guard libraryIsHealthy, libraryFolderAvailable else { return 0 }
+        let count = await downloadService.requeueEligible(now: downloadGate.now)
+        if count > 0 { queueMayHaveChanged() }
+        return count
+    }
+
+    /// True when the catch-up may start a sweep now: library ready, nobody
+    /// watching, some source channel older than 20 h (or never synced) and the
+    /// throttle open. Clears the failure streak when nothing is stale.
+    func staleCheckDue(now: Date) -> Bool {
+        guard libraryIsHealthy, libraryFolderAvailable, !autoSyncRunning, !downloadGate.isWatching else { return false }
+        if case .missing(let tools) = downloadGate.inputs.dependencies, tools.contains("yt-dlp") { return false }
+        let sources = autoSyncSources
+        guard !sources.isEmpty else { return false }
+        guard AutoCheckPolicy.isStale(lastSyncedAt: sources.map { $0.lastSyncedAt }, now: now) else {
+            staleAttemptStreak = 0
+            return false
+        }
+        return AutoCheckPolicy.mayAttempt(lastSweepAt: lastAutoSweepAt, consecutiveStaleAttempts: staleAttemptStreak, now: now)
+    }
+
+    /// Runs the automatic check if it is overdue (see `staleCheckDue`). Safe to
+    /// call from anywhere, any time; most calls return immediately. Returns
+    /// whether a sweep was started.
+    @discardableResult
+    func autoCheckIfStale(reason: String) async -> Bool {
+        let now = downloadGate.now
+        guard staleCheckDue(now: now) else { return false }
+        staleAttemptStreak += 1
+        lastAutoSweepAt = now
+        AppLogger.info("Auto-check is overdue (\(reason)) — running the catch-up sweep")
+        await autoSyncSourceChannels(reason: "catch-up (\(reason))")
+        return true
+    }
+
+    /// The Mac woke from sleep: due retries, tools that may have come back, and
+    /// — once the network has had a moment — the overdue check.
+    func systemDidWake() {
+        lastWakeAt = downloadGate.now
+        lastDependencyRecheckAt = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await self.requeueDueFailures()
+            await self.recheckDependenciesIfMissing()
+            if self.wakeSettleSeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(self.wakeSettleSeconds * 1_000_000_000))
+            }
+            await self.autoCheckIfStale(reason: "wake")
+        }
+    }
+
+    /// The calendar day rolled over (also delivered on wake after a midnight
+    /// sleep): the overdue check, after the same network settle as a wake.
+    func calendarDayDidChange() {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.wakeSettleSeconds > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(self.wakeSettleSeconds * 1_000_000_000))
+            }
+            await self.autoCheckIfStale(reason: "calendar day change")
+        }
+    }
+
+    /// Called by the gate about every 60 s. Everything here decides cheaply
+    /// and is rate-limited: the staleness catch-up (at most one sweep per 30
+    /// minutes, backing off), the in-window retry of failed downloads (every 5
+    /// minutes while the gate is open and something failed) and the re-check of
+    /// missing tools (every 10 minutes while the gate says "dependencies").
+    func gateHeartbeat() {
+        guard libraryIsHealthy else { return }
+        let now = downloadGate.now
+
+        // Not right after a wake: the network is not back yet (the wake path
+        // schedules its own check).
+        let settled = lastWakeAt.map { now.timeIntervalSince($0) >= wakeSettleSeconds || now < $0 } ?? true
+        if settled, staleCheckDue(now: now) {
+            Task { [weak self] in await self?.autoCheckIfStale(reason: "heartbeat") }
+        }
+
+        let sinceRetry = lastRetryTickAt.map { now.timeIntervalSince($0) } ?? .infinity
+        if sinceRetry >= AutoCheckPolicy.retryTickInterval || sinceRetry < 0 {
+            lastRetryTickAt = now
+            if downloadGate.evaluateNow().allowsDownloads, downloadService.failedCount > 0 {
+                Task { [weak self] in await self?.requeueDueFailures() }
+            }
+        }
+
+        if case .missing = downloadGate.inputs.dependencies {
+            let sinceCheck = lastDependencyRecheckAt.map { now.timeIntervalSince($0) } ?? .infinity
+            if sinceCheck >= AutoCheckPolicy.dependencyRecheckInterval || sinceCheck < 0 {
+                Task { [weak self] in await self?.recheckDependenciesIfMissing() }
+            }
+        }
+    }
+
+    /// While yt-dlp / ffmpeg are reported missing, look again: a tool installed
+    /// from Terminal (or relinked by an upgrade) must not cost the whole night
+    /// (LC-14). Skipped while a video is being watched. When the tools are back
+    /// the gate reopens by itself and the overdue check runs.
+    func recheckDependenciesIfMissing() async {
+        guard case .missing = downloadGate.inputs.dependencies,
+              !dependencyRecheckRunning, !downloadGate.isWatching else { return }
+        dependencyRecheckRunning = true
+        lastDependencyRecheckAt = downloadGate.now
+        defer { dependencyRecheckRunning = false }
+
+        let status: DependencyStatus
+        if let rechecker = dependencyRechecker {
+            status = await rechecker()
+        } else {
+            await dependencyService.checkAll()
+            status = dependencyService.status
+        }
+        applyDependencyStatus(status, checked: true)
+        if case .missing = downloadGate.inputs.dependencies { return }
+        AppLogger.info("Dependencies are back — downloads may resume")
+        if dependencyRechecker == nil { await downloadService.resolveToolPaths() }
+        await autoCheckIfStale(reason: "tools found")
     }
 
     // MARK: - Dependencies → gate

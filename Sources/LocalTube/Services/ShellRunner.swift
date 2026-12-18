@@ -504,23 +504,44 @@ enum ShellRunner {
     }
 
     /// Runs a trusted, fixed shell command line synchronously and returns its
-    /// stdout. Built on popen/pclose rather than `Process` on purpose: this is
-    /// called from the quit/launch paths and from Swift-concurrency threads,
-    /// where Foundation's `Process.waitUntilExit()` can take ~0.5 s to notice
-    /// an exit (its exit notification rides a run loop those threads never
-    /// spin) — fatal for "tree dead within 500 ms". `pclose` reaps the child
-    /// itself. `command` must never contain untrusted text.
+    /// stdout. `command` must never contain untrusted text.
+    ///
+    /// Built on `Process` + a pipe read to EOF (not `popen`, which Swift marks
+    /// unavailable on Darwin, and not `waitUntilExit()`, which can take ~0.5 s
+    /// to notice an exit when called from threads that never spin a run loop —
+    /// fatal for "tree dead within 500 ms"). EOF arrives the instant the child
+    /// closes stdout, i.e. when it exits; the exit status is then confirmed with
+    /// a short semaphore wait on the termination handler. `terminationStatus`
+    /// is only read once Foundation reports the process as not running (reading
+    /// it earlier raises on macOS). If the exit notification is lost or slow we
+    /// fall back to "succeeded iff it printed something", which is all the
+    /// callers (a `ps` snapshot / `ps -p` lookup) need.
     static func captureSync(_ command: String) -> (output: String, succeeded: Bool)? {
-        guard let file = popen(command + " </dev/null 2>/dev/null", "r") else { return nil }
-        var data = Data()
-        var buffer = [CChar](repeating: 0, count: 4096)
-        while let line = fgets(&buffer, Int32(buffer.count), file) {
-            data.append(contentsOf: Data(bytes: line, count: strlen(line)))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", command]
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let stdout = Pipe()
+        process.standardOutput = stdout
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try launch(process) } catch { return nil }
+
+        // The child holds the only write end we did not close ourselves.
+        try? stdout.fileHandleForWriting.close()
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+
+        _ = exited.wait(timeout: .now() + 0.25)
+        let output = String(decoding: data, as: UTF8.self)
+        let succeeded: Bool
+        if !process.isRunning {
+            succeeded = process.terminationStatus == 0
+        } else {
+            succeeded = !data.isEmpty
         }
-        let status = pclose(file)
-        // Exited normally (low 7 bits clear) with code 0.
-        let succeeded = status != -1 && (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
-        return (String(decoding: data, as: UTF8.self), succeeded)
+        return (output, succeeded)
     }
 
     // MARK: - Binary lookup

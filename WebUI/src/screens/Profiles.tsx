@@ -5,6 +5,9 @@ import ProfileAvatar from '../components/ProfileAvatar'
 import IconPicker from '../components/IconPicker'
 import ColorPicker from '../components/ColorPicker'
 import { colorHex, DEFAULT_PROFILE_COLOR } from '../lib/profileColors'
+import { activateOnKey } from '../lib/a11y'
+import { useEscapeKey } from '../lib/useEscapeKey'
+import FocusScope from '../components/FocusScope'
 
 // Profiles tab content. The top bar (tabs + Exit) is provided by
 // EditorShell — this component renders only the sidebar + detail body.
@@ -41,6 +44,10 @@ export default function Profiles() {
 
   const selected = sortedProfiles.find(p => p.id === selectedId) ?? sortedProfiles[0] ?? null
   const assigned = new Set(selected ? (profileChannels[selected.id] ?? []) : [])
+
+  // Escape closes whichever sheet is open.
+  useEscapeKey(() => { setShowAdd(false); setNewName('') }, showAdd)
+  useEscapeKey(() => setDeleteConfirmId(null), deleteConfirmId !== null)
 
   const handleAdd = () => {
     const trimmed = newName.trim()
@@ -151,6 +158,12 @@ export default function Profiles() {
                   <div
                     key={p.id}
                     onClick={() => { setSelectedId(p.id); setEditingId(null) }}
+                    // Focusable row (Enter / Space selects). While renaming it
+                    // holds inputs, so it is a plain container then.
+                    role={isEditing ? undefined : 'button'}
+                    tabIndex={isEditing ? undefined : 0}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onKeyDown={isEditing ? undefined : activateOnKey(() => { setSelectedId(p.id); setEditingId(null) })}
                     style={{
                       padding: '10px',
                       borderRadius: 10,
@@ -226,6 +239,7 @@ export default function Profiles() {
                             className="lt-row-btn"
                             onClick={e => { e.stopPropagation(); startEdit(p) }}
                             title="Edit"
+                            aria-label={`Edit ${p.name}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M7.5 1.5L9 3L3.5 8.5H2V7L7.5 1.5Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" fill="none" />
@@ -235,6 +249,7 @@ export default function Profiles() {
                             className="lt-row-btn destructive"
                             onClick={e => { e.stopPropagation(); setDeleteConfirmId(p.id) }}
                             title="Delete"
+                            aria-label={`Delete ${p.name}`}
                           >
                             <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
                               <path d="M2 3H9M3.5 3V2.5A.5.5 0 0 1 4 2H7A.5.5 0 0 1 7.5 2.5V3M4 5.5V8.5M7 5.5V8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -362,97 +377,102 @@ export default function Profiles() {
 
       {/* Add profile modal */}
       {showAdd && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-label="New profile" style={{ width: 460, padding: 32 }}>
-            <h2 style={{ fontSize: 20, marginBottom: 18 }}>New Profile</h2>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="New profile" style={{ width: 460, padding: 32 }}>
+              <h2 style={{ fontSize: 20, marginBottom: 18 }}>New Profile</h2>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 18 }}>
-              <ProfileAvatar
-                profile={{ name: newName || '?', icon: newIcon, color: newColor, emoji: undefined }}
-                size={72}
-              />
-              <input
-                value={newName}
-                onChange={e => setNewName(e.target.value)}
-                placeholder="Name (e.g. Alice)"
-                autoFocus
-                onKeyDown={e => {
-                  if (e.key === 'Enter') handleAdd()
-                  if (e.key === 'Escape') setShowAdd(false)
-                }}
-                style={{
-                  flex: 1,
-                  fontSize: 16,
-                  background: 'var(--surface-el)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 10,
-                  padding: '12px 14px',
-                  color: 'var(--text-primary)',
-                  outline: 'none',
-                }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div>
-                <p className="lt-label" style={{ marginBottom: 8 }}>Color</p>
-                <ColorPicker value={newColor} onChange={setNewColor} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 18 }}>
+                <ProfileAvatar
+                  profile={{ name: newName || '?', icon: newIcon, color: newColor, emoji: undefined }}
+                  size={72}
+                />
+                <input
+                  value={newName}
+                  onChange={e => setNewName(e.target.value)}
+                  placeholder="Name (e.g. Alice)"
+                  autoFocus
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') handleAdd()
+                    if (e.key === 'Escape') setShowAdd(false)
+                  }}
+                  style={{
+                    flex: 1,
+                    fontSize: 16,
+                    background: 'var(--surface-el)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    padding: '12px 14px',
+                    color: 'var(--text-primary)',
+                    outline: 'none',
+                  }}
+                />
               </div>
-              <div>
-                <p className="lt-label" style={{ marginBottom: 8 }}>Icon</p>
-                <IconPicker value={newIcon} onChange={setNewIcon} color={colorHex(newColor)} />
-              </div>
-            </div>
 
-            <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
-              <button
-                className="lt-btn-secondary"
-                onClick={() => { setShowAdd(false); setNewName('') }}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Cancel
-              </button>
-              <button
-                className="lt-btn-primary"
-                onClick={handleAdd}
-                disabled={!newName.trim()}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Create
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div>
+                  <p className="lt-label" style={{ marginBottom: 8 }}>Color</p>
+                  <ColorPicker value={newColor} onChange={setNewColor} />
+                </div>
+                <div>
+                  <p className="lt-label" style={{ marginBottom: 8 }}>Icon</p>
+                  <IconPicker value={newIcon} onChange={setNewIcon} color={colorHex(newColor)} />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, marginTop: 22 }}>
+                <button
+                  className="lt-btn-secondary"
+                  onClick={() => { setShowAdd(false); setNewName('') }}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="lt-btn-primary"
+                  onClick={handleAdd}
+                  disabled={!newName.trim()}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Create
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
       )}
 
       {/* Delete profile confirm */}
       {deleteConfirmId && (() => {
         const p = profiles.find(p => p.id === deleteConfirmId)
         return p ? (
-          <div className="modal-backdrop" role="presentation">
-            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete profile" style={{ width: 340, padding: 28 }}>
-              <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{p.name}"?</h2>
-              <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
-                The profile and its channel assignments will be removed. Channels and videos are not affected.
-              </p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  className="lt-btn-secondary"
-                  onClick={() => setDeleteConfirmId(null)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="lt-btn-destructive"
-                  onClick={() => handleDelete(deleteConfirmId)}
-                  style={{ flex: 1, justifyContent: 'center' }}
-                >
-                  Delete
-                </button>
+          <FocusScope>
+            <div className="modal-backdrop" role="presentation">
+              <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete profile" style={{ width: 340, padding: 28 }}>
+                <h2 style={{ fontSize: 16, marginBottom: 8 }}>Delete "{p.name}"?</h2>
+                <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 20 }}>
+                  The profile and its channel assignments will be removed. Channels and videos are not affected.
+                </p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    autoFocus
+                    className="lt-btn-secondary"
+                    onClick={() => setDeleteConfirmId(null)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="lt-btn-destructive"
+                    onClick={() => handleDelete(deleteConfirmId)}
+                    style={{ flex: 1, justifyContent: 'center' }}
+                  >
+                    Delete
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          </FocusScope>
         ) : null
       })()}
     </div>

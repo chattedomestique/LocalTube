@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react'
 import type { Channel, Video } from '../types'
 import { Thumb } from './VideoCard'
+import { useNow } from '../lib/useNow'
+import { activateOnKey } from '../lib/a11y'
 
 // Shared circular corner button used by the edit-layer affordances on
 // the channel card. Three tones — destructive (×), neutral (hide), and
@@ -60,6 +62,10 @@ interface Props {
   videos: Video[]
   isDownloading?: boolean
   downloadProgress?: number
+  /** Parent-facing surface (edit layer / Admin): show download progress,
+      the spinner badge and "N of M ready". Defaults to `isEditing`; the
+      child viewer never sees any of it (ux-design R4). */
+  showDownloadStatus?: boolean
   onClick: () => void
   /** True when the parent is in the inline edit layer for this profile.
       Adds drag handle + remove-from-profile button; click is a no-op. */
@@ -80,10 +86,21 @@ interface Props {
 const NEW_VIDEO_WINDOW_MS = 1000 * 60 * 60 * 24 * 3
 
 export default function ChannelCard({
-  channel, videos, isDownloading, downloadProgress, onClick,
-  isEditing, isHidden, onRemoveFromProfile, onToggleHidden,
+  channel, videos, isDownloading: isDownloadingProp, downloadProgress, onClick,
+  isEditing, isHidden, onRemoveFromProfile, onToggleHidden, showDownloadStatus,
 }: Props) {
+  const now = useNow()
   const readyVideos = videos.filter(v => v.downloadState === 'ready')
+  const parentView = showDownloadStatus ?? !!isEditing
+  const isDownloading = parentView && isDownloadingProp
+  // Viewer subtitle: only what can actually be watched. A channel whose
+  // videos are all still on their way reads "Coming soon", never a count of
+  // downloads.
+  const subtitle = parentView
+    ? `${readyVideos.length} of ${videos.length} ready`
+    : readyVideos.length === 0 && videos.length > 0
+      ? 'Coming soon'
+      : `${readyVideos.length} ${readyVideos.length === 1 ? 'video' : 'videos'}`
 
   // Image priority for the card:
   //   1. Channel banner (YouTube header art — looks like a channel)
@@ -100,12 +117,18 @@ export default function ChannelCard({
     const t = v.downloadedAt ? Date.parse(v.downloadedAt) : 0
     return t > acc ? t : acc
   }, 0)
-  const hasNewVideo = lastReadyAt > 0 && (Date.now() - lastReadyAt) < NEW_VIDEO_WINDOW_MS
+  const hasNewVideo = lastReadyAt > 0 && (now.getTime() - lastReadyAt) < NEW_VIDEO_WINDOW_MS
 
   return (
     <div
       className="lt-card"
       onClick={isEditing ? undefined : onClick}
+      // Keyboard / remote: focusable and announced as a button unless the
+      // edit layer is on (then the card only carries drag + its own buttons).
+      role={isEditing ? undefined : 'button'}
+      tabIndex={isEditing ? undefined : 0}
+      aria-label={isEditing ? undefined : channel.displayName}
+      onKeyDown={isEditing ? undefined : activateOnKey(onClick)}
       style={{
         aspectRatio: '16/9',
         position: 'relative',
@@ -376,7 +399,7 @@ export default function ChannelCard({
           <rect x="0.5" y="5.5" width="4" height="4" rx="0.75" fill="currentColor" opacity="0.8" />
           <rect x="5.5" y="5.5" width="4" height="4" rx="0.75" fill="currentColor" opacity="0.8" />
         </svg>
-        {videos.length}
+        {parentView ? videos.length : readyVideos.length}
       </div>
 
       {/* Bottom: channel info */}
@@ -433,7 +456,7 @@ export default function ChannelCard({
               color: 'rgba(255,255,255,0.55)',
               marginTop: 2,
             }}>
-              {readyVideos.length} of {videos.length} ready
+              {subtitle}
             </div>
           </div>
         </div>

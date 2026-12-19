@@ -1,9 +1,18 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { useAppStore } from '../store'
 import VideoCard, { Thumb } from '../components/VideoCard'
+import { StatusGlyph } from '../components/DownloadBadge'
+import ConfirmDialog from '../components/ConfirmDialog'
 import LtSelect from '../components/LtSelect'
-import type { Video } from '../types'
-import { thumbUrl } from '../utils'
+import type { Channel as ChannelModel, Video } from '../types'
+import { failureReason, itemStatus, readinessSummary } from '../lib/downloadStatus'
+import { planAddVideos, planSummary } from '../lib/addVideos'
+import { useAddVideos } from '../lib/useAddVideos'
+import { activateOnKey } from '../lib/a11y'
+import { useEscapeKey } from '../lib/useEscapeKey'
+import { useNow } from '../lib/useNow'
+import { usePlaybackActive } from '../lib/usePlaybackMode'
+import FocusScope from '../components/FocusScope'
 
 // Video sort modes for the channel grid/list. Persisted per-app in
 // localStorage so the choice survives navigation.
@@ -23,12 +32,13 @@ function readVideoSort(): VideoSort {
 }
 const videoDate = (v: Video) => (v.downloadedAt ? Date.parse(v.downloadedAt) : 0)
 
-// Banner collapse tuning — full banner at scrollTop=0, fully gone by
-// COLLAPSE_DISTANCE. Easing is applied to the raw progress so the early
-// scroll feels grippy and the tail eases out, matching YouTube's collapse.
+// The banner is natural scroll content of this fixed height (the collapse is
+// done by the browser, see the long comment further down).
 const BANNER_HEIGHT = 300
-const COLLAPSE_DISTANCE = 220
-const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3)
+
+// Stable identity for "this channel has no videos yet" so memo deps below
+// don't change on every render.
+const NO_VIDEOS: Video[] = []
 
 // Ambient bg tuning. A long fade plus a tighter rate limit means up to
 // ~4 layers are in flight simultaneously at peak scroll — a continuous
@@ -38,11 +48,41 @@ const BG_SWAP_INTERVAL_MS = 220
 const MAX_BG_LAYERS = 5
 
 export default function Channel() {
-  const { state, nav, navigateTo, send } = useAppStore()
+  const { state, nav, navigateTo } = useAppStore()
+  const channel = state.channels.find(c => c.id === nav.channelId)
+
+  // BT-01: the "not found" guard lives here, in a parent, so ChannelScreen can
+  // call all of its hooks unconditionally. It used to be an early return that
+  // sat above ~15 hooks: when the channel disappeared while this screen was
+  // mounted (a `channelRemoved` event, a stale id), the hook count changed
+  // and React threw, blanking the screen.
+  if (!channel) {
+    return (
+      <div style={{
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        height: '100%',
+        gap: 12,
+      }}>
+        <p style={{ color: 'var(--text-secondary)' }}>Channel not found.</p>
+        <button className="lt-btn-secondary" onClick={() => navigateTo({ screen: 'library' })}>
+          ← Back to Library
+        </button>
+      </div>
+    )
+  }
+  return <ChannelScreen channel={channel} />
+}
+
+function ChannelScreen({ channel }: { channel: ChannelModel }) {
+  const { state, navigateTo, send, showToast } = useAppStore()
   const {
-    channels, videos, appMode, activeDownload, activeProfileId,
-    profileFavorites, isEditing, profiles, playlists, playlistVideos,
+    videos, appMode, activeDownload, activeProfileId,
+    profileFavorites, isEditing, profiles, playlistVideos,
   } = state
+  const playing = usePlaybackActive()
 
   // Active playlist + its membership, for the edit-layer add-to-queue
   // affordance. Adults curate via the edit layer; kids never see the +.
@@ -58,7 +98,8 @@ export default function Channel() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [showAddVideos, setShowAddVideos] = useState(false)
   const [urlInput, setUrlInput] = useState('')
-  const [adding, setAdding] = useState(false)
+  // The video the parent asked to remove; set → confirm dialog is up.
+  const [pendingDeleteVideo, setPendingDeleteVideo] = useState<Video | null>(null)
   const [pageSize, setPageSize] = useState<number>(() => {
     const saved = localStorage.getItem('lt-page-size')
     return saved ? Number(saved) : 24
@@ -97,14 +138,14 @@ export default function Channel() {
   const topBarRef = useRef<HTMLDivElement>(null)
 
   // Reset to first page whenever the channel changes or search changes
-  useEffect(() => { setCurrentPage(0) }, [nav.channelId, searchQuery])
+  useEffect(() => { setCurrentPage(0) }, [channel.id, searchQuery])
 
   // Scroll content area back to top on every page change and on channel
   // change — the rAF loop will pick up the new scrollTop on the next
   // frame and reset transform/shadow to their baselines automatically.
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0, behavior: 'instant' })
-  }, [currentPage, nav.channelId])
+  }, [currentPage, channel.id])
 
   // Ten-foot UX: wheel/trackpad scrolling should work anywhere on the
   // channel screen, not just when the cursor happens to be over the video
@@ -119,10 +160,14 @@ export default function Channel() {
     container.scrollBy({ top: e.deltaY, left: e.deltaX, behavior: 'auto' })
   }, [])
 
-  const channel = channels.find(c => c.id === nav.channelId)
-  const channelVideos = (nav.channelId ? videos[nav.channelId] : []) ?? []
+  const channelVideos = videos[channel.id] ?? NO_VIDEOS
   const isEditor = appMode === 'editor'
-  const bannerPath = channel?.bannerPath ?? ''
+  // Only the parent (Admin, or the active profile's edit layer) ever sees a
+  // download state. This is the same rule VideoCard's PendingVideoCard uses;
+  // the child viewer gets ready videos only, with no queued / paused / failed
+  // wording, no error text, no retry and no sync chatter.
+  const showDownloadState = isEditor || (isEditing && !!activeProfileId)
+  const bannerPath = channel.bannerPath ?? ''
 
   // Top-bar elevation shadow — toggled when the banner is essentially
   // gone (intersectionRatio < 0.1). When there's no banner at all, keep
@@ -148,8 +193,13 @@ export default function Channel() {
     return () => observer.disconnect()
   }, [bannerPath])
 
+  const visibleVideos = useMemo(
+    () => (showDownloadState ? channelVideos : channelVideos.filter(v => v.downloadState === 'ready')),
+    [channelVideos, showDownloadState]
+  )
+
   const sortedVideos = useMemo(() => {
-    const list = [...channelVideos]
+    const list = [...visibleVideos]
     switch (videoSort) {
       case 'newest':   return list.sort((a, b) => videoDate(b) - videoDate(a))
       case 'oldest':   return list.sort((a, b) => videoDate(a) - videoDate(b))
@@ -158,54 +208,60 @@ export default function Channel() {
       case 'shortest': return list.sort((a, b) => (a.durationSeconds || 0) - (b.durationSeconds || 0))
       default:         return list.sort((a, b) => a.sortOrder - b.sortOrder)
     }
-  }, [channelVideos, videoSort])
-  const isSyncing = channel ? (state.syncingChannelIds ?? []).includes(channel.id) : false
+  }, [visibleVideos, videoSort])
+  const isSyncing = (state.syncingChannelIds ?? []).includes(channel.id)
 
-  if (!channel) {
-    return (
-      <div style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100%',
-        gap: 12,
-      }}>
-        <p style={{ color: 'var(--text-secondary)' }}>Channel not found.</p>
-        <button className="lt-btn-secondary" onClick={() => navigateTo({ screen: 'library' })}>
-          ← Back to Library
-        </button>
-      </div>
-    )
-  }
+  const { readyCount, pendingCount, failedCount } = useMemo(() => {
+    let ready = 0, pending = 0, failed = 0
+    for (const v of sortedVideos) {
+      if (v.downloadState === 'ready') ready++
+      else if (v.downloadState === 'error') failed++
+      else pending++
+    }
+    return { readyCount: ready, pendingCount: pending, failedCount: failed }
+  }, [sortedVideos])
+
+  // What "Add Videos" would actually do with the pasted text (new / already
+  // in this channel / not a YouTube video). Same id rules as Swift.
+  const addPlan = useMemo(
+    () => planAddVideos(urlInput, channelVideos.map(v => v.youtubeVideoId)),
+    [urlInput, channelVideos]
+  )
+
+  const closeAddVideos = useCallback(() => {
+    setShowAddVideos(false)
+    setUrlInput('')
+  }, [])
+
+  // Escape closes whichever of these is open (the video confirm handles its
+  // own Escape).
+  useEscapeKey(() => setShowDeleteConfirm(false), showDeleteConfirm)
+  useEscapeKey(closeAddVideos, showAddVideos)
 
   const handleDeleteChannel = () => {
     send({ type: 'deleteChannel', payload: { channelId: channel.id } })
     navigateTo({ screen: 'library' })
   }
 
-  // H9 fix: Keep loading state visible until a stateUpdate event arrives from
-  // Swift confirming the videos were processed. Use a timeout fallback so the
-  // UI is never stuck if Swift fails to respond.
+  const addVideos = useAddVideos(channel.id)
   const handleAddVideos = () => {
-    const urls = urlInput
-      .split('\n')
-      .map(u => u.trim())
-      .filter(u => u.length > 0)
-    if (urls.length === 0) return
-    setAdding(true)
-    send({ type: 'addVideoURLs', payload: { channelId: channel.id, urls } })
-    setUrlInput('')
-    // Reset after a reasonable timeout — the stateUpdate event from Swift
-    // will update the video list. This timeout is a fallback.
-    setTimeout(() => {
-      setAdding(false)
-      setShowAddVideos(false)
-    }, 2000)
+    addVideos(addPlan)
+    closeAddVideos()
   }
 
+  // Removing deletes the file, so it always goes through the confirm dialog
+  // (also the failed-card "Remove" button, which calls the same handler).
   const handleDeleteVideo = (videoId: string) => {
-    send({ type: 'deleteVideo', payload: { videoId } })
+    const video = channelVideos.find(v => v.id === videoId)
+    if (video) setPendingDeleteVideo(video)
+  }
+
+  const confirmDeleteVideo = () => {
+    const video = pendingDeleteVideo
+    if (!video) return
+    send({ type: 'deleteVideo', payload: { videoId: video.id } })
+    showToast(`Removed "${video.title}" from LocalTube.`, 'success')
+    setPendingDeleteVideo(null)
   }
 
   const handleRetry = (videoId: string) => {
@@ -217,15 +273,6 @@ export default function Channel() {
     setCurrentPage(0)
     localStorage.setItem('lt-page-size', String(size))
   }
-
-  const readyCount = useMemo(
-    () => sortedVideos.filter(v => v.downloadState === 'ready').length,
-    [sortedVideos]
-  )
-  const failedCount = useMemo(
-    () => sortedVideos.filter(v => v.downloadState === 'error').length,
-    [sortedVideos]
-  )
 
   const favoriteIds = useMemo(
     () => new Set(activeProfileId ? (profileFavorites[activeProfileId] ?? []) : []),
@@ -253,12 +300,15 @@ export default function Channel() {
   // Pick a random thumbnail from this channel to use as the *initial* ambient
   // background. The scroll-driven crossfade below takes over once the user
   // starts scrolling.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const hasVideos = sortedVideos.length > 0
   const initialBgThumb = useMemo(() => {
     const withThumb = sortedVideos.filter(v => v.thumbnailPath)
     if (withThumb.length === 0) return null
     return withThumb[Math.floor(Math.random() * withThumb.length)]
-  }, [channel.id, sortedVideos.length > 0])
+    // Deliberately keyed on "does this channel have videos at all" and not on
+    // the list itself: the pick must stay put while the list changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channel.id, hasVideos])
 
   // ── Ambient background: rolling N-layer stack ─────────────────────────────
   // Apple-quality "liquid" backgrounds work because they always show a
@@ -352,9 +402,10 @@ export default function Channel() {
     })
 
     cards.forEach(el => observer.observe(el))
+    const visibleIds = visibleIdsRef.current
     return () => {
       observer.disconnect()
-      visibleIdsRef.current.clear()
+      visibleIds.clear()
       if (settleTimerRef.current !== null) {
         window.clearTimeout(settleTimerRef.current)
         settleTimerRef.current = null
@@ -371,8 +422,10 @@ export default function Channel() {
       overflow: 'hidden',
       background: 'var(--bg)',
     }}>
-      {/* ── Ambient background (rolling N-layer blend) ────────────────────── */}
-      {bgLayers.length > 0 && (
+      {/* ── Ambient background (rolling N-layer blend) ──────────────────────
+          Not mounted while a video plays (Playback Mode): up to 5 layers of
+          two full-screen blurred images are real GPU memory. */}
+      {!playing && bgLayers.length > 0 && (
         <div style={{ position: 'absolute', inset: 0, zIndex: 0, pointerEvents: 'none' }}>
           {bgLayers.map(layer => (
             <BgBlurLayer
@@ -503,7 +556,9 @@ export default function Channel() {
             color: 'var(--text-secondary)',
             marginLeft: 4,
           }}>
-            {readyCount}/{sortedVideos.length}
+            {showDownloadState
+              ? readinessSummary(readyCount, pendingCount, failedCount)
+              : `${readyCount} ${readyCount === 1 ? 'video' : 'videos'}`}
           </div>
         </div>
 
@@ -540,8 +595,9 @@ export default function Channel() {
             )
           )}
 
-          {/* Syncing indicator — shown in any mode while sync is running */}
-          {isSyncing && (
+          {/* Syncing indicator — parent surfaces only (the child sees no
+              machinery) while a sync is running */}
+          {showDownloadState && isSyncing && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px', borderRadius: 8, background: 'rgba(155,93,229,0.1)', border: '0.5px solid rgba(155,93,229,0.3)' }}>
               <svg className="spinner" width="12" height="12" viewBox="0 0 12 12" fill="none">
                 <circle cx="6" cy="6" r="4.5" stroke="rgba(155,93,229,0.3)" strokeWidth="1.5" />
@@ -555,7 +611,7 @@ export default function Channel() {
               visible (not just !isSyncing) so the user can see the
               current sync state and force a retry. Disabled while
               actively syncing; otherwise click to refresh. */}
-          {isEditor && channel?.type === 'source' && !isSyncing && (
+          {isEditor && channel.type === 'source' && !isSyncing && (
             <button
               className={channel.lastSyncError ? "lt-btn-destructive" : "lt-btn-secondary"}
               onClick={() => send({ type: 'syncChannel', payload: { channelId: channel.id } })}
@@ -708,7 +764,7 @@ export default function Channel() {
 
       {/* Sync error banner — visible when the last sync attempt failed.
           Shows the actual error message so the parent can debug. */}
-      {channel.lastSyncError && (
+      {showDownloadState && channel.lastSyncError && (
         <div style={{
           padding: '12px 44px',
           background: 'rgba(248,113,113,0.10)',
@@ -768,7 +824,7 @@ export default function Channel() {
             padding: '8px 14px',
             maxWidth: 480,
             transition: 'border-color 150ms ease',
-          }}>
+          }} className="lt-search">
             <svg width="15" height="15" viewBox="0 0 15 15" fill="none" style={{ flexShrink: 0, color: 'var(--text-tertiary)' }}>
               <circle cx="6.5" cy="6.5" r="5" stroke="currentColor" strokeWidth="1.4" />
               <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
@@ -778,6 +834,7 @@ export default function Channel() {
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder="Search videos…"
+              aria-label="Search videos"
               style={{
                 flex: 1,
                 background: 'none',
@@ -790,6 +847,8 @@ export default function Channel() {
             />
             {searchQuery && (
               <button
+                type="button"
+                aria-label="Clear search"
                 onClick={() => setSearchQuery('')}
                 style={{
                   background: 'none',
@@ -878,17 +937,21 @@ export default function Channel() {
                 <polygon points="11,10 21,14 11,18" fill="var(--text-tertiary)" />
               </svg>
             </div>
-            <h2 style={{ fontSize: 30 }}>No videos in {channel.displayName}</h2>
+            <h2 style={{ fontSize: 30 }}>
+              {showDownloadState ? `No videos in ${channel.displayName}` : 'Nothing here yet'}
+            </h2>
             <p style={{ fontSize: 18, color: 'var(--text-secondary)', textAlign: 'center', maxWidth: 380 }}>
-              {isSyncing
-                ? 'Fetching video list from YouTube…'
-                : channel.type === 'source' && isEditor
-                  ? 'Hit Sync to pull the latest videos from this YouTube channel, or add individual URLs below.'
-                  : channel.type === 'source'
-                    ? 'Videos will appear here once synced.'
-                    : isEditor
-                      ? 'Add YouTube video URLs to start downloading.'
-                      : 'Videos will appear here when they\'re added.'}
+              {!showDownloadState
+                ? 'Check back soon!'
+                : isSyncing
+                  ? 'Fetching video list from YouTube…'
+                  : channel.type === 'source' && isEditor
+                    ? 'Hit Sync to pull the latest videos from this YouTube channel, or add individual URLs below.'
+                    : channel.type === 'source'
+                      ? 'Videos will appear here once synced.'
+                      : isEditor
+                        ? 'Add YouTube video URLs to start downloading.'
+                        : 'Videos will appear here when they\'re added.'}
             </p>
             {isEditor && channel.type === 'source' && !isSyncing && (
               <button
@@ -971,7 +1034,7 @@ export default function Channel() {
                         send({ type: 'playVideo', payload: { videoId: video.id, source: 'channel', contextId: channel.id } })
                       }}
                       onDelete={isEditor ? () => handleDeleteVideo(video.id) : undefined}
-                      onRetry={() => handleRetry(video.id)}
+                      onRetry={showDownloadState ? () => handleRetry(video.id) : undefined}
                       onToggleFavorite={
                         activeProfileId
                           ? () => send({
@@ -1036,15 +1099,16 @@ export default function Channel() {
         ) : (
           // List view
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            {sortedVideos.map(video => (
+            {filteredVideos.map(video => (
               <VideoListRow
                 key={video.id}
                 video={video}
                 isEditorMode={isEditor}
+                showDownloadState={showDownloadState}
                 isActiveDownload={activeDownload?.videoId === video.id}
                 onPlay={() => send({ type: 'playVideo', payload: { videoId: video.id, source: 'channel', contextId: channel.id } })}
                 onDelete={isEditor ? () => handleDeleteVideo(video.id) : undefined}
-                onRetry={() => handleRetry(video.id)}
+                onRetry={showDownloadState ? () => handleRetry(video.id) : undefined}
               />
             ))}
           </div>
@@ -1055,94 +1119,128 @@ export default function Channel() {
 
       {/* Delete channel confirm modal */}
       {showDeleteConfirm && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 480, padding: '44px 40px' }}>
-            <div style={{
-              width: 72,
-              height: 72,
-              borderRadius: 20,
-              background: 'rgba(248,113,113,0.1)',
-              border: '1px solid rgba(248,113,113,0.25)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginBottom: 16,
-            }}>
-              <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
-                <path d="M3 6H21M8 6V4H16V6M10 11V17M14 11V17" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                <path d="M5 6L6 20H18L19 6" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
-            <h2 style={{ fontSize: 26, marginBottom: 8 }}>Delete "{channel.displayName}"?</h2>
-            <p style={{ fontSize: 18, color: 'var(--text-secondary)', marginBottom: 24 }}>
-              This will remove the channel and all its videos from LocalTube. Downloaded files will also be deleted.
-            </p>
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button
-                className="lt-btn-secondary"
-                onClick={() => setShowDeleteConfirm(false)}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Cancel
-              </button>
-              <button
-                className="lt-btn-destructive"
-                onClick={handleDeleteChannel}
-                style={{ flex: 1, justifyContent: 'center' }}
-              >
-                Delete Channel
-              </button>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Confirm delete channel" style={{ width: 480, padding: '44px 40px' }}>
+              <div style={{
+                width: 72,
+                height: 72,
+                borderRadius: 20,
+                background: 'rgba(248,113,113,0.1)',
+                border: '1px solid rgba(248,113,113,0.25)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                marginBottom: 16,
+              }}>
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
+                  <path d="M3 6H21M8 6V4H16V6M10 11V17M14 11V17" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d="M5 6L6 20H18L19 6" stroke="#f87171" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </div>
+              <h2 style={{ fontSize: 26, marginBottom: 8 }}>Delete "{channel.displayName}"?</h2>
+              <p style={{ fontSize: 18, color: 'var(--text-secondary)', marginBottom: 24 }}>
+                This will remove the channel and all its videos from LocalTube. Downloaded files will also be deleted.
+              </p>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button
+                  autoFocus
+                  className="lt-btn-secondary"
+                  onClick={() => setShowDeleteConfirm(false)}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="lt-btn-destructive"
+                  onClick={handleDeleteChannel}
+                  style={{ flex: 1, justifyContent: 'center' }}
+                >
+                  Delete Channel
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
       )}
 
       {/* Add videos modal */}
       {showAddVideos && (
-        <div className="modal-backdrop" role="presentation">
-          <div className="modal-panel" role="dialog" aria-modal="true" aria-label="Add videos" style={{ width: 600, padding: '40px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
-              <div>
-                <h2 style={{ fontSize: 26, marginBottom: 4 }}>Add Videos</h2>
-                <p style={{ fontSize: 18, color: 'var(--text-secondary)' }}>
-                  Paste YouTube URLs, one per line.
-                </p>
+        <FocusScope>
+          <div className="modal-backdrop" role="presentation">
+            <div className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="channel-add-videos-title" style={{ width: 600, padding: '40px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
+                <div>
+                  <h2 id="channel-add-videos-title" style={{ fontSize: 26, marginBottom: 4 }}>Add Videos</h2>
+                  <p style={{ fontSize: 18, color: 'var(--text-secondary)' }}>
+                    Paste YouTube URLs, one per line.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="lt-btn-ghost"
+                  aria-label="Close"
+                  onClick={closeAddVideos}
+                  style={{ padding: '6px 8px' }}
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
+                    <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                  </svg>
+                </button>
               </div>
-              <button
-                className="lt-btn-ghost"
-                onClick={() => { setShowAddVideos(false); setUrlInput('') }}
-                style={{ padding: '6px 8px' }}
-              >
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                  <path d="M3 3L13 13M13 3L3 13" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-                </svg>
-              </button>
-            </div>
-            <textarea
-              className="lt-input"
-              value={urlInput}
-              onChange={e => setUrlInput(e.target.value)}
-              placeholder={"https://youtube.com/watch?v=...\nhttps://youtube.com/watch?v=..."}
-              rows={8}
-              style={{ fontFamily: 'ui-monospace, monospace', fontSize: 17 }}
-            />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
-              <button
-                className="lt-btn-secondary"
-                onClick={() => { setShowAddVideos(false); setUrlInput('') }}
-              >
-                Cancel
-              </button>
-              <button
-                className="lt-btn-primary"
-                onClick={handleAddVideos}
-                disabled={urlInput.trim().length === 0 || adding}
-              >
-                {adding ? 'Adding...' : `Queue Downloads`}
-              </button>
+              <textarea
+                autoFocus
+                className="lt-input"
+                aria-label="YouTube URLs"
+                value={urlInput}
+                onChange={e => setUrlInput(e.target.value)}
+                placeholder={"https://youtube.com/watch?v=...\nhttps://youtube.com/watch?v=..."}
+                rows={8}
+                style={{ fontFamily: 'ui-monospace, monospace', fontSize: 17 }}
+              />
+              {urlInput.trim().length > 0 && (
+                <p role="status" style={{ fontSize: 15, marginTop: 10, color: addPlan.urls.length > 0 ? 'var(--text-secondary)' : 'var(--destructive)' }}>
+                  {planSummary(addPlan)}
+                </p>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
+                <button
+                  type="button"
+                  className="lt-btn-secondary"
+                  onClick={closeAddVideos}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="lt-btn-primary"
+                  onClick={handleAddVideos}
+                  disabled={addPlan.urls.length === 0}
+                  style={{ opacity: addPlan.urls.length === 0 ? 0.4 : 1 }}
+                >
+                  Queue Downloads
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </FocusScope>
+      )}
+
+      {/* Remove video confirm — deleting removes the file, so ask first.
+          Cancel has focus; Escape / clicking outside cancel. */}
+      {pendingDeleteVideo && (
+        <ConfirmDialog
+          title="Remove this video from LocalTube?"
+          confirmLabel="Remove Video"
+          onConfirm={confirmDeleteVideo}
+          onCancel={() => setPendingDeleteVideo(null)}
+        >
+          <strong style={{ color: 'var(--text-primary)', fontWeight: 600, wordBreak: 'break-word' }}>
+            {pendingDeleteVideo.title}
+          </strong>
+          <br />
+          Its file will be deleted.
+        </ConfirmDialog>
       )}
     </div>
   )
@@ -1233,9 +1331,14 @@ function BgBlurLayer({ video, fadeMs }: {
 }
 
 // ─── List Row ─────────────────────────────────────────────────────────────────
+// `showDownloadState` is the same parent-only rule VideoCard uses: the child
+// viewer sees a title, a duration and nothing else — no queued / paused /
+// failed wording, no error text, no retry. (Channel already filters a
+// viewer's list down to ready videos; this is the second lock on that door.)
 function VideoListRow({
   video,
   isEditorMode,
+  showDownloadState,
   isActiveDownload,
   onPlay,
   onDelete,
@@ -1243,17 +1346,20 @@ function VideoListRow({
 }: {
   video: Video
   isEditorMode: boolean
+  showDownloadState: boolean
   isActiveDownload?: boolean
   onPlay: () => void
   onDelete?: () => void
   onRetry?: () => void
 }) {
   const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
   const [deleteBtnHovered, setDeleteBtnHovered] = useState(false)
   const isReady = video.downloadState === 'ready'
-  const isDownloading = video.downloadState === 'downloading' || isActiveDownload
-  const isQueued = video.downloadState === 'queued'
   const isError = video.downloadState === 'error'
+  // Controls that are normally revealed by hover must also appear for
+  // keyboard focus.
+  const revealControls = hovered || focused
 
   const duration = (() => {
     const s = video.durationSeconds
@@ -1267,8 +1373,16 @@ function VideoListRow({
 
   return (
     <div
+      role={isReady ? 'button' : undefined}
+      tabIndex={isReady ? 0 : undefined}
+      aria-label={isReady ? video.title : undefined}
+      onKeyDown={isReady ? activateOnKey(onPlay) : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false)
+      }}
       onClick={isReady ? onPlay : undefined}
       style={{
         display: 'flex',
@@ -1276,7 +1390,7 @@ function VideoListRow({
         gap: 14,
         padding: '8px 12px',
         borderRadius: 10,
-        background: hovered ? 'var(--surface)' : 'transparent',
+        background: revealControls ? 'var(--surface)' : 'transparent',
         cursor: isReady ? 'pointer' : 'default',
         transition: 'background 140ms cubic-bezier(0.89,0,0.14,1)',
       }}
@@ -1305,7 +1419,7 @@ function VideoListRow({
             background: 'rgba(0,0,0,0.8)',
             borderRadius: 3,
             padding: '1px 4px',
-            fontSize: 9,
+            fontSize: 11,
             fontWeight: 700,
             color: 'white',
           }}>
@@ -1317,7 +1431,7 @@ function VideoListRow({
       {/* Title */}
       <div style={{ flex: 1, minWidth: 0 }}>
         <p style={{
-          fontSize: 13,
+          fontSize: 14,
           fontWeight: 500,
           color: isReady ? 'var(--text-primary)' : 'var(--text-secondary)',
           whiteSpace: 'nowrap',
@@ -1329,38 +1443,21 @@ function VideoListRow({
         </p>
       </div>
 
-      {/* State */}
+      {/* State — parent surfaces only */}
       <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-        {isDownloading && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <svg className="spinner" width="12" height="12" viewBox="0 0 12 12" fill="none">
-              <circle cx="6" cy="6" r="4.5" stroke="rgba(155,93,229,0.3)" strokeWidth="1.5" />
-              <path d="M6 1.5A4.5 4.5 0 0 1 10.5 6" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span style={{ fontSize: 11, color: 'var(--accent)' }}>
-              {Math.round(video.downloadProgress * 100)}%
-            </span>
-          </div>
+        {showDownloadState && (
+          <RowDownloadState
+            video={video}
+            isActiveDownload={isActiveDownload}
+            onRetry={onRetry}
+            onRemove={onDelete}
+          />
         )}
-        {isQueued && (
-          <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>Queued</span>
-        )}
-        {isReady && (
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-            <circle cx="7" cy="7" r="5.5" fill="none" stroke="#34d399" strokeWidth="1.5" />
-            <path d="M4.5 7L6.5 9L9.5 5" stroke="#34d399" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        )}
-        {isError && (
+        {isEditorMode && onDelete && !isError && (
           <button
-            className="lt-btn-retry"
-            onClick={(e) => { e.stopPropagation(); onRetry?.() }}
-          >
-            Retry
-          </button>
-        )}
-        {isEditorMode && onDelete && (
-          <button
+            type="button"
+            aria-label={`Remove ${video.title}`}
+            title="Remove video"
             onMouseEnter={() => setDeleteBtnHovered(true)}
             onMouseLeave={() => setDeleteBtnHovered(false)}
             onClick={(e) => { e.stopPropagation(); onDelete() }}
@@ -1368,20 +1465,20 @@ function VideoListRow({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              width: 26,
-              height: 26,
+              width: 28,
+              height: 28,
               borderRadius: 6,
               border: `1px solid ${deleteBtnHovered ? 'rgba(248,113,113,0.55)' : 'rgba(248,113,113,0.3)'}`,
               background: deleteBtnHovered ? 'rgba(248,113,113,0.22)' : 'rgba(248,113,113,0.1)',
               color: 'var(--destructive)',
               cursor: 'pointer',
-              opacity: hovered ? 1 : 0,
-              transform: hovered ? 'scale(1)' : 'scale(0.8)',
+              opacity: revealControls ? 1 : 0,
+              transform: revealControls ? 'scale(1)' : 'scale(0.8)',
               transition: 'opacity 140ms cubic-bezier(0.89,0,0.14,1), transform 180ms cubic-bezier(0.89,0,0.14,1), background 120ms cubic-bezier(0.89,0,0.14,1), border-color 120ms cubic-bezier(0.89,0,0.14,1)',
-              pointerEvents: hovered ? 'auto' : 'none',
+              pointerEvents: revealControls ? 'auto' : 'none',
             }}
           >
-            <svg width="11" height="11" viewBox="0 0 11 11" fill="none">
+            <svg width="12" height="12" viewBox="0 0 11 11" fill="none" aria-hidden>
               <path d="M2 2.5H9M3.5 2.5V2A1 1 0 0 1 4.5 1H6.5A1 1 0 0 1 7.5 2V2.5M4 4.5V8.5M7 4.5V8.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
               <path d="M2.5 2.5L3 9.5H8L8.5 2.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -1389,6 +1486,84 @@ function VideoListRow({
         )}
       </div>
     </div>
+  )
+}
+
+// Download state for one list row — mounted only on parent surfaces, so the
+// child viewer's rows never even subscribe to the clock.
+function RowDownloadState({
+  video,
+  isActiveDownload,
+  onRetry,
+  onRemove,
+}: {
+  video: Video
+  isActiveDownload?: boolean
+  onRetry?: () => void
+  onRemove?: () => void
+}) {
+  const { state } = useAppStore()
+  const now = useNow()
+  const gate = state.downloadGate
+
+  // `isActiveDownload` can lag a pause by a tick; only believe it while the
+  // gate is open (or unknown on an older Swift build). Same as VideoCard.
+  const live = isActiveDownload === true
+    && video.downloadState === 'queued'
+    && (!gate || gate.kind === 'open')
+  const shown: Video = live ? { ...video, downloadState: 'downloading' } : video
+  const status = itemStatus(shown, gate, now, undefined, state.nowPlayingVideoId !== undefined)
+  const isError = video.downloadState === 'error'
+
+  if (video.downloadState === 'ready') {
+    return (
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
+        <circle cx="7" cy="7" r="5.5" fill="none" stroke="#34d399" strokeWidth="1.5" />
+        <path d="M4.5 7L6.5 9L9.5 5" stroke="#34d399" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    )
+  }
+  if (!status) return null
+
+  return (
+    <>
+      <span
+        title={isError ? failureReason(video) : status.detail}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          fontSize: 13,
+          whiteSpace: 'nowrap',
+          color: isError
+            ? '#fca5a5'
+            : status.tone === 'accent' ? 'var(--accent)' : 'var(--text-secondary)',
+        }}
+      >
+        <StatusGlyph icon={status.icon} tone={status.tone} size={14} />
+        {status.label}
+      </span>
+      {isError && onRetry && (
+        <button
+          type="button"
+          className="lt-btn-retry"
+          onClick={(e) => { e.stopPropagation(); onRetry() }}
+          style={{ fontSize: 13 }}
+        >
+          Try again
+        </button>
+      )}
+      {isError && onRemove && (
+        <button
+          type="button"
+          className="lt-btn-xs secondary"
+          onClick={(e) => { e.stopPropagation(); onRemove() }}
+          style={{ flex: 'none', fontSize: 13, padding: '5px 12px' }}
+        >
+          Remove
+        </button>
+      )}
+    </>
   )
 }
 

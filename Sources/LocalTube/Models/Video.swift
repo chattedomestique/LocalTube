@@ -28,6 +28,16 @@ struct Video: Identifiable, Codable, Hashable, Sendable {
     /// re-fetches the image instead of serving the stale cached bytes.
     var thumbnailVersion: Int
 
+    // Retry bookkeeping (migration 10). Defaults mean "never failed / eligible".
+    /// Failed attempts since the last success; drives the backoff schedule.
+    var attemptCount: Int
+    var lastAttemptAt: Date?
+    /// When an automatic retry becomes eligible; nil on an `.error` row with
+    /// a `downloadErrorKind` means "parked" (manual retry only).
+    var nextAttemptAt: Date?
+    /// Raw value of `DownloadFailureKind`; nil on legacy error rows.
+    var downloadErrorKind: String?
+
     // MARK: - Computed
 
     // M2 fix: Removed FileManager.fileExists check to avoid TOCTOU race
@@ -57,7 +67,11 @@ struct Video: Identifiable, Codable, Hashable, Sendable {
         downloadProgress: Double = 0,
         downloadError: String? = nil,
         sortOrder: Int = 0,
-        thumbnailVersion: Int = 0
+        thumbnailVersion: Int = 0,
+        attemptCount: Int = 0,
+        lastAttemptAt: Date? = nil,
+        nextAttemptAt: Date? = nil,
+        downloadErrorKind: String? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -73,6 +87,45 @@ struct Video: Identifiable, Codable, Hashable, Sendable {
         self.downloadError = downloadError
         self.sortOrder = sortOrder
         self.thumbnailVersion = thumbnailVersion
+        self.attemptCount = attemptCount
+        self.lastAttemptAt = lastAttemptAt
+        self.nextAttemptAt = nextAttemptAt
+        self.downloadErrorKind = downloadErrorKind
+    }
+
+    // MARK: - Codable
+    //
+    // Hand-written decoding so blobs encoded before the retry fields existed
+    // (and any future additive field) keep decoding: the synthesized
+    // initializer would throw keyNotFound for a missing non-optional key.
+
+    enum CodingKeys: String, CodingKey {
+        case id, channelId, youtubeVideoId, title, localFilePath, thumbnailPath
+        case downloadedAt, durationSeconds, resumePositionSeconds, downloadState
+        case downloadProgress, downloadError, sortOrder, thumbnailVersion
+        case attemptCount, lastAttemptAt, nextAttemptAt, downloadErrorKind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        channelId = try c.decode(UUID.self, forKey: .channelId)
+        youtubeVideoId = try c.decode(String.self, forKey: .youtubeVideoId)
+        title = try c.decode(String.self, forKey: .title)
+        localFilePath = try c.decode(String.self, forKey: .localFilePath)
+        thumbnailPath = try c.decode(String.self, forKey: .thumbnailPath)
+        downloadedAt = try c.decode(Date.self, forKey: .downloadedAt)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        resumePositionSeconds = try c.decode(Double.self, forKey: .resumePositionSeconds)
+        downloadState = try c.decode(DownloadState.self, forKey: .downloadState)
+        downloadProgress = try c.decode(Double.self, forKey: .downloadProgress)
+        downloadError = try c.decodeIfPresent(String.self, forKey: .downloadError)
+        sortOrder = try c.decode(Int.self, forKey: .sortOrder)
+        thumbnailVersion = try c.decode(Int.self, forKey: .thumbnailVersion)
+        attemptCount = try c.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0
+        lastAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+        nextAttemptAt = try c.decodeIfPresent(Date.self, forKey: .nextAttemptAt)
+        downloadErrorKind = try c.decodeIfPresent(String.self, forKey: .downloadErrorKind)
     }
 }
 

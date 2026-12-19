@@ -42,6 +42,12 @@ jobs:
       - name: Type-check + build
         run: npm run build
 
+      # Plain `node --test` over the pure helpers (download status wording,
+      # settings draft, store reducer, ...). No extra dependency; Node 22
+      # strips the TypeScript types itself.
+      - name: Unit tests
+        run: npm test
+
       # The Vite output is committed under Sources/LocalTube/Resources/WebUI
       # because the Swift bundle embeds it. Flag a stale commit without
       # failing the job — chunk hashes can legitimately differ between
@@ -54,6 +60,40 @@ jobs:
             echo "::warning::Committed WebUI bundle differs from a fresh build. Run 'npm run build' in WebUI and commit Sources/LocalTube/Resources/WebUI."
             git status --short -- Sources/LocalTube/Resources/WebUI
           fi
+
+  # The download pipeline's brain (gate, schedule, failure policy, process
+  # tree control, validation, database, DownloadService flow) is
+  # Foundation-only, so it compiles and runs on Linux — in about two
+  # minutes instead of a macOS runner. The tests spawn real process trees,
+  # real ffmpeg/ffprobe and a fake yt-dlp, so this is not a mock-only suite.
+  # AppKit/AVKit/WebKit/Sparkle code is compiled by the macOS job below.
+  core-tests:
+    name: Core tests (Linux, Swift 6)
+    runs-on: ubuntu-latest
+    container: swift:6.0-noble
+    timeout-minutes: 30
+    env:
+      # A real-process scenario that cannot run (ffmpeg / ffprobe / bash gone
+      # from the image) fails the job instead of being skipped silently: the
+      # download-flow, upgrade and validator proofs must really execute.
+      LT_REQUIRE_REAL_PROCESS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # ps: process-tree enumeration. ffmpeg/ffprobe: real media for the
+      # validator and download-flow tests. python3: fixture helper in a few
+      # tests. libsqlite3-dev: the SQLite3 module map.
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            procps ffmpeg python3 libsqlite3-dev ca-certificates
+
+      - name: Type-check the core
+        run: SWIFT_BIN=/usr/bin Scripts/typecheck-core.sh
+
+      - name: Run the core tests
+        run: SWIFT_BIN=/usr/bin Scripts/typecheck-core.sh --test
 
   macos:
     name: macOS app (swift build + package)

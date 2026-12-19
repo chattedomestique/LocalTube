@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { useAppStore } from '../store'
 import type { NavScreen } from '../types'
+import DownloadStatusChip from './DownloadStatusChip'
 
 /**
  * Single unified shell for ALL admin-mode surfaces. ("Editor" was the
@@ -60,8 +61,7 @@ export default function EditorShell({
   activeTab: EditorTab
   children: ReactNode
 }) {
-  const { state, navigateTo, send } = useAppStore()
-  const { activeDownload } = state
+  const { navigateTo, send } = useAppStore()
 
   const handleExit = () => {
     send({ type: 'exitEditorMode' })
@@ -87,6 +87,9 @@ export default function EditorShell({
         backdropFilter: 'blur(12px)',
         WebkitBackdropFilter: 'blur(12px)',
         flexShrink: 0,
+        // Keeps the Downloads popover above the tab content below.
+        position: 'relative',
+        zIndex: 20,
       }}>
         {/* Editor badge — anchor the user in the parent surface */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -124,27 +127,9 @@ export default function EditorShell({
           ))}
         </div>
 
-        {/* Active download chip — keeps parents aware while editing */}
-        {activeDownload && (
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            padding: '4px 10px',
-            borderRadius: 99,
-            background: 'var(--surface-el)',
-            border: '1px solid var(--border)',
-            marginLeft: 4,
-          }}>
-            <svg className="spinner" width="11" height="11" viewBox="0 0 11 11" fill="none">
-              <circle cx="5.5" cy="5.5" r="4" stroke="rgba(255,255,255,0.2)" strokeWidth="1.5" />
-              <path d="M5.5 1.5A4 4 0 0 1 9.5 5.5" stroke="var(--accent)" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-              {Math.round(activeDownload.progress * 100)}%
-            </span>
-          </div>
-        )}
+        {/* Download status — hidden unless there is something to say.
+            Opens the Downloads popover (parents only; this shell is Admin). */}
+        <DownloadStatusChip onChangeSchedule={() => navigateTo({ screen: 'settings' })} />
 
         <div style={{ flex: 1 }} />
 

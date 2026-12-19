@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { usePlaybackActive } from '../lib/usePlaybackMode'
 
 /**
  * Ambient blurred-image background. Same visual stack as the channel
@@ -12,8 +13,15 @@ import { useState, useEffect, useRef } from 'react'
  * out of the rolling buffer. This gives a smooth continuous blend
  * with no fade-to-black moments — exactly the pattern used on the
  * channel page.
+ *
+ * Playback Mode (PLAN D13): while a video plays this renders nothing, owns
+ * no interval and holds no layers — each layer is two full-screen images
+ * under blur(64px)/blur(40px), which is real GPU memory and a raster spike
+ * every cycle. With reduced motion it shows one still image.
  */
-const MAX_LAYERS = 4
+// Two layers are enough for the cross-fade (the newer one fades in over the
+// older, which is then the only one left underneath).
+const MAX_LAYERS = 2
 const DEFAULT_CYCLE_MS = 9000
 const FADE_MS = 1400
 
@@ -29,34 +37,49 @@ export default function AmbientBackground({
   const [layers, setLayers] = useState<Layer[]>([])
   const keyRef = useRef(0)
   const idxRef = useRef(0)
+  const playing = usePlaybackActive()
 
-  // Seed with the first source whenever the source list changes
-  // identity. Pick the first random index so reopening the library
-  // doesn't always start on the same banner.
+  // The rotation reads the latest list through a ref so a new array identity
+  // with the same contents (it changes on every download progress tick) does
+  // not restart the timer.
+  const sourcesRef = useRef(sources)
+  useEffect(() => {
+    sourcesRef.current = sources
+  })
+
+  // Seed with the first source whenever the list's contents change, and
+  // again when Playback Mode ends. Pick a random index so reopening the
+  // library doesn't always start on the same banner. While a video plays the
+  // layers are dropped so their backing stores are freed.
   const sourcesSig = sources.join('|')
   useEffect(() => {
-    if (sources.length === 0) {
+    const list = sourcesRef.current
+    if (playing || list.length === 0) {
       setLayers([])
       return
     }
-    idxRef.current = Math.floor(Math.random() * sources.length)
-    setLayers([{ key: keyRef.current++, src: sources[idxRef.current] }])
-  }, [sourcesSig])  // eslint-disable-line react-hooks/exhaustive-deps
+    idxRef.current = Math.floor(Math.random() * list.length)
+    setLayers([{ key: keyRef.current++, src: list[idxRef.current] }])
+  }, [sourcesSig, playing])
 
-  // Rotate. Skipped when there's only one source.
+  // Rotate. Skipped when there's only one source, while a video plays, and
+  // when the system asks for reduced motion.
   useEffect(() => {
-    if (sources.length <= 1) return
+    if (playing || sourcesRef.current.length <= 1) return
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
     const t = window.setInterval(() => {
-      idxRef.current = (idxRef.current + 1) % sources.length
-      const next = sources[idxRef.current]
+      const list = sourcesRef.current
+      if (list.length === 0) return
+      idxRef.current = (idxRef.current + 1) % list.length
+      const next = list[idxRef.current]
       setLayers(prev =>
         [...prev, { key: keyRef.current++, src: next }].slice(-MAX_LAYERS)
       )
     }, cycleMs)
     return () => window.clearInterval(t)
-  }, [sources, cycleMs])
+  }, [sourcesSig, cycleMs, playing])
 
-  if (layers.length === 0) return null
+  if (playing || layers.length === 0) return null
 
   return (
     <div style={{ position: 'absolute', inset: 0, zIndex: 0, pointerEvents: 'none' }}>

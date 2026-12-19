@@ -25,6 +25,11 @@ const defaultState: AppState = {
     editorAutoLockMinutes: 15,
     downloadQuality: 'best',
     checkDepsOnLaunch: true,
+    downloadScheduleEnabled: true,
+    downloadWindowStartMinute: 1380, // 11:00 PM
+    downloadWindowEndMinute: 240,    // 4:00 AM
+    keepAwakeWhileQueued: true,
+    minFreeDiskGB: 5,
   },
   dependencyStatus: {
     ytDlp: false,
@@ -32,6 +37,7 @@ const defaultState: AppState = {
   },
   activeDownload: undefined,
   pendingDownloadCount: 0,
+  downloadGate: undefined,
   syncingChannelIds: [],
   isEditing: false,
   profiles: [],
@@ -82,6 +88,12 @@ interface AppStore {
   setOnFolderSelected: (fn: ((path: string) => void) | undefined) => void
   onPINValidated?: (valid: boolean, lockoutSeconds: number) => void
   setOnPINValidated: (fn: ((valid: boolean, lockoutSeconds: number) => void) | undefined) => void
+  /** Where to land after the next successful PIN (e.g. the picker's
+      "Settings" button). Consumed by App when admin mode starts; dropped by
+      PINEntry on cancel. Lives here, not in a callback, because PINEntry owns
+      the `onPINValidated` slot (BA-10). */
+  postPinNav?: NavState
+  setPostPinNav: (nav: NavState | undefined) => void
   toasts: Toast[]
   showToast: (message: string, kind?: ToastKind) => void
   dismissToast: (id: number) => void
@@ -96,6 +108,7 @@ type Action =
   | { kind: 'navigate'; nav: NavState }
   | { kind: 'setOnFolderSelected'; fn: ((path: string) => void) | undefined }
   | { kind: 'setOnPINValidated'; fn: ((valid: boolean, lockoutSeconds: number) => void) | undefined }
+  | { kind: 'setPostPinNav'; nav: NavState | undefined }
   | { kind: 'toast'; toast: Toast }
   | { kind: 'dismissToast'; id: number }
   | { kind: 'clearPendingFolderAnalysis' }
@@ -106,11 +119,21 @@ interface FullState {
   nav: NavState
   onFolderSelected?: (path: string) => void
   onPINValidated?: (valid: boolean, lockoutSeconds: number) => void
+  postPinNav?: NavState
   toasts: Toast[]
   libraryUI: LibraryUIState
 }
 
-function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
+/** True when a progress tick must be ignored: the video is merely queued
+ *  (paused / waiting) and the download gate is known to be closed. With no
+ *  gate yet (older Swift build) progress is always applied. */
+function isStaleProgress(app: AppState, video: Video): boolean {
+  return video.downloadState === 'queued'
+    && app.downloadGate !== undefined
+    && app.downloadGate.kind !== 'open'
+}
+
+export function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
   switch (event.type) {
     case 'stateUpdate': {
       const updated = { ...app, ...event.payload }
@@ -127,9 +150,21 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
       // Optional keys that Swift omits when nil must clear, not linger.
       if (!('activeDownload' in event.payload)) updated.activeDownload = undefined
       if (!('libraryLoadError' in event.payload)) updated.libraryLoadError = undefined
+      // A snapshot never carries `nowPlayingVideoId` (Swift reports playback
+      // through `nowPlayingChanged` only, and holds snapshots while a video
+      // plays), so a snapshot that reaches the page means nothing is playing.
+      // Without this a lost `nowPlayingChanged(nil)` would leave the page in
+      // Playback Mode. `?? undefined` also turns a stray JSON null into "not
+      // playing": usePlaybackMode reads `null !== undefined` as "playing".
+      updated.nowPlayingVideoId = event.payload.nowPlayingVideoId ?? undefined
       return updated
     }
     case 'downloadProgress': {
+      // Swift holds everything while a video plays. A tick that was already in
+      // flight must not rebuild `videos`: Playback Mode reads a changed
+      // `videos` as "Swift stopped holding events, playback is over" and
+      // un-hides the page under the player (WU-2 / RE-2).
+      if (app.nowPlayingVideoId !== undefined) return app
       const { videoId, progress } = event.payload
       const videos = { ...app.videos }
       let found = false
@@ -137,6 +172,9 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
         const list = videos[channelId]
         const idx = list.findIndex(v => v.id === videoId)
         if (idx !== -1) {
+          // Late progress after a pause must not flip a queued video back
+          // to 'downloading' (PS-21).
+          if (isStaleProgress(app, list[idx])) continue
           found = true
           const updated = [...list]
           updated[idx] = {
@@ -159,6 +197,7 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
     // Batch variant: apply multiple progress updates in a single state change.
     // Reduces 12 dispatches/sec (6 downloads × 2 ticks) to ≤1 per anim frame.
     case 'downloadProgressBatch': {
+      if (app.nowPlayingVideoId !== undefined) return app // see downloadProgress
       const entries = event.payload
       const videos = { ...app.videos }
       let lastVideoId = ''
@@ -169,6 +208,7 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
           const list = videos[channelId]
           const idx = list.findIndex(v => v.id === videoId)
           if (idx !== -1) {
+            if (isStaleProgress(app, list[idx])) continue
             anyFound = true
             // Only clone the channel array once per channel
             if (list === app.videos[channelId]) {
@@ -285,6 +325,9 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
         profileFavorites[pid] = app.profileFavorites[pid].filter(id => id !== videoId)
       }
       return { ...app, videos, playlistVideos, profileFavorites }
+    }
+    case 'downloadGateChanged': {
+      return { ...app, downloadGate: event.payload }
     }
     case 'settingsUpdated': {
       return { ...app, settings: { ...app.settings, ...event.payload.settings } }
@@ -417,6 +460,18 @@ function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
 
 let nextToastId = 1
 
+/** The relocation sheet belongs to the parent. When the session is no longer an
+ *  admin one and the library is reachable (the parent pressed Exit Admin or
+ *  Done Editing while it was open), drop it: a child must never be left with a
+ *  "Move the library" sheet on screen. With the library unreachable the sheet
+ *  stays (the modal itself then offers a non-admin only the safe option). */
+export function libraryUIForApp(app: AppState, ui: LibraryUIState): LibraryUIState {
+  if (!ui.pendingFolderAnalysis) return ui
+  const admin = app.appMode === 'editor' || app.isEditing
+  if (admin || !app.libraryFolderAvailable) return ui
+  return { ...ui, pendingFolderAnalysis: null }
+}
+
 function applyLibraryUI(ui: LibraryUIState, event: BridgeEvent): LibraryUIState {
   switch (event.type) {
     case 'libraryFolderPicked':
@@ -449,10 +504,11 @@ function reducer(state: FullState, action: Action): FullState {
         }
         toasts = [...toasts, toast].slice(-4)
       }
+      const app = applyBridgeEvent(state.app, event)
       return {
         ...state,
-        app: applyBridgeEvent(state.app, event),
-        libraryUI: applyLibraryUI(state.libraryUI, event),
+        app,
+        libraryUI: libraryUIForApp(app, applyLibraryUI(state.libraryUI, event)),
         toasts,
       }
     }
@@ -462,6 +518,8 @@ function reducer(state: FullState, action: Action): FullState {
       return { ...state, onFolderSelected: action.fn }
     case 'setOnPINValidated':
       return { ...state, onPINValidated: action.fn }
+    case 'setPostPinNav':
+      return { ...state, postPinNav: action.nav }
     case 'toast':
       return { ...state, toasts: [...state.toasts, action.toast].slice(-4) }
     case 'dismissToast':
@@ -517,6 +575,17 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         return
       }
 
+      // A video just started: ticks still waiting for their animation frame
+      // belong to before it. Drop them rather than let them land under the
+      // player (the reducer ignores any that arrive later).
+      if (event.type === 'nowPlayingChanged' && event.payload.videoId) {
+        progressBufferRef.current = {}
+        if (progressRafRef.current !== null) {
+          cancelAnimationFrame(progressRafRef.current)
+          progressRafRef.current = null
+        }
+      }
+
       // Batch download progress events — coalesce into one dispatch per frame
       if (event.type === 'downloadProgress') {
         const { videoId, progress } = event.payload
@@ -568,6 +637,10 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     []
   )
 
+  const setPostPinNav = useCallback((nav: NavState | undefined) => {
+    reducerDispatch({ kind: 'setPostPinNav', nav })
+  }, [])
+
   const showToast = useCallback((message: string, kind: ToastKind = 'info') => {
     reducerDispatch({ kind: 'toast', toast: { id: nextToastId++, message, kind } })
   }, [])
@@ -594,6 +667,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     setOnFolderSelected,
     onPINValidated: fullState.onPINValidated,
     setOnPINValidated,
+    postPinNav: fullState.postPinNav,
+    setPostPinNav,
     toasts: fullState.toasts,
     showToast,
     dismissToast,

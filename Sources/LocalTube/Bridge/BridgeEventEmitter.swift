@@ -6,14 +6,99 @@ import Foundation
 // Calls window.LocalTubeBridge.dispatch(event, payload) in the WKWebView.
 // All calls must happen on the main thread (WKWebView requirement).
 // Mirror any new event in WebUI/src/types.ts (BridgeEvent).
+//
+// Playback suppression (PLAN D13): while the native player is up the WebView
+// is hidden, so everything except the pass-through events
+// (`PlaybackSuppression.passThroughEvents`: `nowPlayingChanged`,
+// `autoPlaybackModeChanged` and a few one-shot replies) is held and coalesced
+// into ONE fresh `stateUpdate` (or, if nothing was held, a tiny refresh of the
+// watched videos) when playback ends. If the end is noticed through the
+// independent player signal instead of the player's own closing event, the
+// emitter sends `nowPlayingChanged(nil)` itself, exactly once, before that
+// flush. The decision logic is the pure `PlaybackSuppression`; this class
+// owns the timers and the WebKit calls.
 
 @MainActor
 final class BridgeEventEmitter {
     weak var webView: WKWebView?
 
+    /// The app state used for deferred work (end-of-playback flush, coalesced
+    /// video refreshes, the debounced gate event). Set by the bridge.
+    weak var appState: AppState?
+
+    /// Independent "is the player panel still on screen?" signal (the download
+    /// gate's `isPlayerVisible`). The emitter learns about playback from its
+    /// own `nowPlayingChanged` emissions; if this provider says the player is
+    /// gone, suppression ends and the owed update is flushed, so a missed
+    /// closing event can never leave the UI stale. nil = trust the events.
+    var playerVisibleProvider: (@MainActor () -> Bool)?
+
+    /// Called (at most about once a second) after queue/gate activity has
+    /// settled: the shell uses it to refresh the keep-awake assertion.
+    var onQueueSettled: (@MainActor () -> Void)?
+
+    // MARK: Deferred-work state
+
+    private var suppression = PlaybackSuppression()
+    /// Toasts raised during playback; replayed after the flush (max 3).
+    private var heldToasts: [(message: String, kind: String)] = []
+    private static let maxHeldToasts = 3
+    private var endOfPlaybackTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var gateTask: Task<Void, Never>?
+    private var videoFlushTask: Task<Void, Never>?
+    private var dirtyVideoIds: [UUID] = []
+    /// Canonical JSON of the last `downloadGate` object the UI was given
+    /// (event or snapshot): an unchanged object is not sent again.
+    private var lastGateJSON: Data?
+
+    /// Max spacing of `downloadGateChanged` events caused by counter changes.
+    private static let gateDebounceNanos: UInt64 = 1_000_000_000
+    /// Delay that merges a burst of per-video refreshes into one event per channel.
+    private static let videoFlushNanos: UInt64 = 250_000_000
+    /// How often an owed update re-checks that the player is still up.
+    private static let watchdogNanos: UInt64 = 1_000_000_000
+
     // MARK: - Emit helpers
 
     func emit(_ event: String, payload: [String: Any] = [:]) {
+        guard admit(event, payload: payload) else { return }
+        send(event, payload: payload)
+    }
+
+    /// Like `emit`, but the payload is built only if the event is actually
+    /// sent: a full snapshot is never assembled while it would be dropped.
+    private func emitBuilt(_ event: String, build: () -> [String: Any]) {
+        guard admit(event, payload: nil) else { return }
+        send(event, payload: build())
+    }
+
+    /// Playback gate. True = send now. A held event owes the UI a fresh
+    /// snapshot (toasts are additionally kept for replay).
+    private func admit(_ event: String, payload: [String: Any]?) -> Bool {
+        reconcilePlayback()
+        switch suppression.admit(event: event) {
+        case .send:
+            return true
+        case .hold:
+            if event == "toast", let payload, let message = payload["message"] as? String {
+                holdToast(message: message, kind: (payload["kind"] as? String) ?? "info")
+            }
+            startWatchdogIfNeeded()
+            return false
+        }
+    }
+
+    /// Asks the independent player signal whether playback is really still on.
+    private func reconcilePlayback() {
+        guard suppression.isPlaying else { return }
+        if suppression.reconcile(playerVisible: playerVisibleProvider?()) {
+            scheduleEndOfPlayback()
+        }
+    }
+
+    /// The actual WebKit call (no gating).
+    private func send(_ event: String, payload: [String: Any]) {
         guard let webView else { return }
 
         // Serialise the envelope to JSON, then convert to pure-ASCII by
@@ -52,11 +137,175 @@ final class BridgeEventEmitter {
         }
     }
 
+    // MARK: - Playback suppression plumbing
+
+    private func holdToast(message: String, kind: String) {
+        guard !heldToasts.contains(where: { $0.message == message && $0.kind == kind }) else { return }
+        heldToasts.append((message, kind))
+        if heldToasts.count > Self.maxHeldToasts {
+            heldToasts.removeFirst(heldToasts.count - Self.maxHeldToasts)
+        }
+    }
+
+    /// While events are being held, re-check once a second that the player is
+    /// still up: if it vanished without a closing `nowPlayingChanged(nil)`
+    /// and no further event arrives, the owed update is still flushed.
+    private func startWatchdogIfNeeded() {
+        guard watchdogTask == nil, suppression.needsWatchdog, playerVisibleProvider != nil else { return }
+        watchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: BridgeEventEmitter.watchdogNanos)
+            guard let self else { return }
+            self.watchdogTask = nil
+            self.reconcilePlayback()
+            self.startWatchdogIfNeeded()
+        }
+    }
+
+    /// Runs the end-of-playback work on the next main-actor turn, so the
+    /// player's own teardown (ordering the panel out) is not delayed by it.
+    private func scheduleEndOfPlayback() {
+        guard endOfPlaybackTask == nil else { return }
+        endOfPlaybackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.endOfPlaybackTask = nil
+            self.finishPlayback()
+        }
+    }
+
+    private func finishPlayback() {
+        if suppression.isPlaying {
+            suppression.reconcile(playerVisible: playerVisibleProvider?())
+        }
+        guard let end = suppression.takeEndOfPlayback() else { return }
+        // The end was noticed by the independent signal, not by the player's
+        // own `nowPlayingChanged(nil)`: tell the page now (once), so it leaves
+        // playback mode even if the snapshot below cannot (RE-3).
+        if end.sendNowPlayingEnd { sendNowPlaying(videoId: nil) }
+        guard let appState else {
+            heldToasts.removeAll()
+            return
+        }
+        if end.fullSnapshot {
+            emitStateUpdate(appState)
+        } else {
+            // Nothing was held: only the watched videos changed (resume position).
+            var byChannel: [UUID: [Video]] = [:]
+            for id in end.refreshVideoIds {
+                if let video = appState.videoById(id) { byChannel[video.channelId, default: []].append(video) }
+            }
+            for (channelId, videos) in byChannel {
+                emitVideosUpserted(channelId: channelId, videos: videos)
+            }
+        }
+        let toasts = heldToasts
+        heldToasts.removeAll()
+        for toast in toasts { emitToast(toast.message, kind: toast.kind) }
+    }
+
     // MARK: - Convenience typed emitters
 
-    /// Push the full app state snapshot to JS
+    /// Push the full app state snapshot to JS. While a video plays the
+    /// snapshot is not even assembled: it is owed and sent once afterwards.
+    /// Any snapshot may follow a queue change, so the debounced queue
+    /// activity runs too: keep-awake and the gate counters refresh (RE-1).
     func emitStateUpdate(_ appState: AppState) {
-        emit("stateUpdate", payload: appState.bridgePayload())
+        self.appState = appState
+        emitBuilt("stateUpdate") {
+            let payload = appState.bridgePayload()
+            // The snapshot carries the gate object too: remember it so the
+            // next identical `downloadGateChanged` is not sent again.
+            if let gate = payload["downloadGate"] as? [String: Any] {
+                lastGateJSON = Self.canonicalJSON(gate)
+            }
+            return payload
+        }
+        noteQueueActivity()
+    }
+
+    // MARK: - Download gate + queue counters
+
+    /// `downloadGateChanged` (PLAN §3.4): the gate verdict, schedule and queue
+    /// counters. Immediate; an object identical to the last one the UI was
+    /// given is not sent again.
+    func emitDownloadGateChanged(_ appState: AppState) {
+        self.appState = appState
+        guard admit("downloadGateChanged", payload: nil) else { return }
+        let payload = appState.downloadGatePayload()
+        let json = Self.canonicalJSON(payload)
+        if let json, json == lastGateJSON { return }
+        lastGateJSON = json
+        send("downloadGateChanged", payload: payload)
+    }
+
+    /// The queue counters (or the schedule) may have changed. Debounced to at
+    /// most one `downloadGateChanged` per second (trailing); also tells the
+    /// shell (`onQueueSettled`) so it can refresh the keep-awake assertion.
+    func noteQueueActivity() {
+        guard gateTask == nil else { return }
+        gateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: BridgeEventEmitter.gateDebounceNanos)
+            guard let self else { return }
+            self.gateTask = nil
+            if let appState = self.appState { self.emitDownloadGateChanged(appState) }
+            self.onQueueSettled?()
+        }
+    }
+
+    /// Order-independent JSON bytes of a small payload, for change detection.
+    private static func canonicalJSON(_ object: [String: Any]) -> Data? {
+        guard JSONSerialization.isValidJSONObject(object) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    // MARK: - Download events
+
+    /// Forwards one `DownloadEvent` the cheap way (see `DownloadEventPlan`):
+    /// progress ticks stay single tiny events; completion, error and pause
+    /// refresh just the affected video (coalesced) instead of re-sending the
+    /// whole library. `.paused` is never an error and never a toast.
+    func emitDownloadEvent(_ event: DownloadEvent, appState: AppState) {
+        if self.appState !== appState { self.appState = appState }   // progress ticks arrive ~8x a second
+        let plan = DownloadEventPlan(event)
+        switch plan.immediate {
+        case .progress(let videoId, let progress)?:
+            emitDownloadProgress(videoId: videoId.uuidString, progress: progress)
+        case .completed(let videoId)?:
+            emitDownloadCompleted(videoId: videoId.uuidString)
+        case .error(let videoId, let message)?:
+            emitDownloadError(videoId: videoId.uuidString, error: message)
+        case nil:
+            break
+        }
+        if let videoId = plan.refreshVideoId { noteVideoChanged(videoId) }
+        if plan.countsChanged { noteQueueActivity() }
+    }
+
+    /// Queues the video's full record for the next coalesced refresh (250 ms):
+    /// a burst of completions, errors or pauses becomes one `videosUpserted`
+    /// per channel.
+    func noteVideoChanged(_ id: UUID) {
+        if !dirtyVideoIds.contains(id) { dirtyVideoIds.append(id) }
+        guard videoFlushTask == nil else { return }
+        videoFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: BridgeEventEmitter.videoFlushNanos)
+            guard let self else { return }
+            self.videoFlushTask = nil
+            self.flushDirtyVideos()
+        }
+    }
+
+    private func flushDirtyVideos() {
+        let ids = dirtyVideoIds
+        dirtyVideoIds.removeAll()
+        guard !ids.isEmpty, let appState else { return }
+        var byChannel: [UUID: [Video]] = [:]
+        for id in ids {
+            // A video deleted meanwhile has already been announced by `videoRemoved`.
+            if let video = appState.videoById(id) { byChannel[video.channelId, default: []].append(video) }
+        }
+        for (channelId, videos) in byChannel {
+            emitVideosUpserted(channelId: channelId, videos: videos)
+        }
     }
 
     func emitDownloadProgress(videoId: String, progress: Double) {
@@ -132,10 +381,13 @@ final class BridgeEventEmitter {
     }
 
     func emitVideosUpserted(channelId: UUID, videos: [Video]) {
-        emit("videosUpserted", payload: [
-            "channelId": channelId.uuidString,
-            "videos": videos.map { $0.bridgePayload() },
-        ])
+        emitBuilt("videosUpserted") {
+            let payload: [String: Any] = [
+                "channelId": channelId.uuidString,
+                "videos": videos.map { $0.bridgePayload() },
+            ]
+            return payload
+        }
     }
 
     func emitVideoRemoved(id: UUID) {
@@ -223,8 +475,25 @@ final class BridgeEventEmitter {
 
     /// The video currently playing in the floating player, or nil when the
     /// player closes. Drives the now-playing highlight in the queue tray.
+    ///
+    /// This is also how the emitter learns that playback started or ended
+    /// (`PlaybackSuppression`): the event itself is always sent, and ending
+    /// playback schedules the one-time flush of whatever was held.
     func emitNowPlayingChanged(videoId: UUID?) {
-        emit("nowPlayingChanged", payload: [
+        if let videoId {
+            suppression.playbackStarted(videoId: videoId)
+        } else {
+            suppression.playbackEnded()
+        }
+        // Always sent (pass-through): bypasses the admission check so the
+        // independent player signal cannot veto the very event that starts playback.
+        sendNowPlaying(videoId: videoId)
+        if videoId == nil { scheduleEndOfPlayback() }
+    }
+
+    /// The raw `nowPlayingChanged` event (no gating, no suppression bookkeeping).
+    private func sendNowPlaying(videoId: UUID?) {
+        send("nowPlayingChanged", payload: [
             "videoId": videoId?.uuidString as Any,
         ])
     }
@@ -290,10 +559,8 @@ extension AppState {
             "showPINEntry":  showPINEntry,
             "editorRemainingSeconds": editorRemainingSeconds,
             "settings": settings.bridgePayload(),
-            "dependencyStatus": [
-                "ytDlp":  dependencyStatus.ytDlp,
-                "ffmpeg": dependencyStatus.ffmpeg,
-            ],
+            // ytDlp / ffmpeg as before, plus ytDlpVersion (null when unknown).
+            "dependencyStatus": dependencyStatus.bridgePayload,
             "libraryFolderAvailable": libraryFolderAvailable,
             "isScanning": maintenance.isScanning,
             "isRelocating": maintenance.isRelocating,
@@ -318,6 +585,9 @@ extension AppState {
             ]
         }
         payload["pendingDownloadCount"] = pendingDownloadCount
+
+        // Download gate verdict + schedule + queue counters (PLAN §3.4)
+        payload["downloadGate"] = downloadGatePayload()
 
         // Channels currently being synced
         payload["syncingChannelIds"] = syncingChannelIds.map { $0.uuidString }
@@ -410,6 +680,12 @@ extension Video {
             "thumbnailVersion":      thumbnailVersion,
         ]
         if let err = downloadError { p["downloadError"] = err }
+        // Retry bookkeeping (PLAN §3.4): the raw `DownloadFailureKind`, the
+        // ISO time of the next automatic retry (absent = parked / none) and
+        // the number of failed attempts.
+        if let kind = downloadErrorKind { p["downloadErrorKind"] = kind }
+        if let next = nextAttemptAt { p["nextAttemptAt"] = sharedISO8601Formatter.string(from: next) }
+        p["attemptCount"] = attemptCount
         return p
     }
 }
@@ -422,6 +698,9 @@ extension AppSettings {
             "downloadQuality":       downloadQuality.rawValue,
         ]
         if let fp = downloadFolderPath { p["downloadFolderPath"] = fp }
+        // Download schedule keys (PLAN §3.4): enabled, window start/end minute,
+        // keep-awake, minimum free disk.
+        for (key, value) in downloadScheduleBridgeFields { p[key] = value }
         return p
     }
 }

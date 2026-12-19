@@ -14,9 +14,41 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     // MARK: - Dependencies
 
-    weak var appState: AppState?
+    weak var appState: AppState? {
+        didSet { wireEmitter() }
+    }
     weak var playerOverlayController: PlayerOverlayController?
     let emitter = BridgeEventEmitter()
+
+    /// The folder the human last chose in the native picker this session
+    /// (security SEC-02). `relocateLibrary` is only accepted for exactly that
+    /// path, once.
+    private var pickedFolder = PickedFolderBinding()
+    /// When that pick was made (`ProcessInfo.systemUptime`): a pick abandoned
+    /// in a cancelled modal expires (`BridgeAuthorization.isPickFresh`).
+    private var pickedFolderAt: TimeInterval?
+
+    private func recordPickedFolder(_ path: String) {
+        pickedFolder.record(path)
+        pickedFolderAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// An admin session ended: whatever was picked during it is spent.
+    private func forgetPickedFolder() {
+        pickedFolder.clear()
+        pickedFolderAt = nil
+    }
+
+    /// Gives the emitter what it needs for deferred work and for the playback
+    /// suppression cross-check. The player-visible signal is the download
+    /// gate's `isPlayerVisible`, which `PlayerOverlayController` drives from
+    /// `show()` / `dismiss()`; it is Swift-owned and never comes from JS.
+    private func wireEmitter() {
+        emitter.appState = appState
+        emitter.playerVisibleProvider = { [weak state = appState] in
+            state?.downloadGate.isPlayerVisible ?? false
+        }
+    }
 
     // MARK: - WKScriptMessageHandler
 
@@ -28,7 +60,9 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
     ) {
         guard let body = message.body as? [String: Any],
               let typeStr = body["type"] as? String else {
-            AppLogger.error("Bridge: malformed message body: \(message.body)")
+            // Keys only: the body of a malformed message could contain a PIN.
+            let keys = (message.body as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "<not a dictionary>"
+            AppLogger.error("Bridge: malformed message body (keys: \(keys))")
             return
         }
 
@@ -44,6 +78,29 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             AppLogger.info("Bridge ← JS: \(typeStr)")
         } else {
             AppLogger.info("Bridge ← JS: \(typeStr) (payload redacted)")
+        }
+
+        // The single authorization point (security SEC-01, PLAN D14). The
+        // WebUI is not a trust boundary: whatever the admin-only handlers
+        // below do, they only run for an admin session (PIN-gated editor
+        // mode or the inline edit layer), the first-run setup, or the narrow
+        // "library unavailable" recovery. A denied message is answered with a
+        // friendly toast and otherwise ignored.
+        guard let appState else {
+            AppLogger.error("Bridge: \(typeStr) ignored — app state is gone")
+            return
+        }
+        let isAdmin = appState.isAdminSession
+        guard BridgeAuthorization.isAllowed(
+            messageType,
+            isAdmin: isAdmin,
+            needsPINSetup: appState.needsPINSetup,
+            isOnboarding: appState.isOnboarding,
+            libraryUnavailable: !appState.libraryFolderAvailable
+        ) else {
+            AppLogger.error("Bridge: \(typeStr) denied — needs an admin session")
+            replyToDenied(messageType, appState: appState)
+            return
         }
 
         switch messageType {
@@ -64,6 +121,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         case .saveSettings:      handleSaveSettings(payloadDict)
         case .checkDependencies: handleCheckDependencies()
         case .syncChannel:         handleSyncChannel(payloadDict)
+        case .syncAllChannels:     handleSyncAllChannels()
         case .uploadChannelBanner: handleUploadChannelBanner(payloadDict)
         case .setActiveProfile:    handleSetActiveProfile(payloadDict)
         case .addProfile:          handleAddProfile(payloadDict)
@@ -91,6 +149,31 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         case .recheckLibraryFolder: handleRecheckLibraryFolder()
         case .retryFailedDownloads: handleRetryFailedDownloads(payloadDict)
         case .checkForUpdates:      handleCheckForUpdates()
+        }
+    }
+
+    /// A denied message is never just dropped: whatever the WebUI is waiting
+    /// for (a busy modal, an unsaved form) gets an answer (BA-3, RB-2). The
+    /// per-message choice is the pure `BridgeAuthorization.denialReply`.
+    private func replyToDenied(_ type: BridgeMessageType, appState: AppState) {
+        let reply = BridgeAuthorization.denialReply(for: type)
+        // `libraryRelocated` carries its own error toast; every other denial
+        // gets the friendly one.
+        if reply != .relocationRefused {
+            emitter.emitToast(BridgeCopy.deniedMessage, kind: "warning")
+        }
+        switch reply {
+        case .toastOnly:
+            break
+        case .folderPickCancelled:
+            emitter.emitLibraryFolderPicked(analysis: nil)
+        case .relocationRefused:
+            emitter.emitLibraryRelocated(result: LibraryRelocationResult(
+                mode: .switchOnly, newRoot: "", message: BridgeCopy.deniedMessage))
+        case .settingsResync:
+            emitter.emitSettingsUpdated(appState.settings)
+        case .stateResync:
+            emitter.emitStateUpdate(appState)
         }
     }
 
@@ -129,6 +212,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
                     self.emitter.emitLibraryFolderPicked(analysis: nil)
                     return
                 }
+                // Only THIS folder can be relocated to (SEC-02).
+                self.recordPickedFolder(url.path)
                 let analysis = await appState.maintenance.analyzeFolder(url.path)
                 self.emitter.emitLibraryFolderPicked(analysis: analysis)
             }
@@ -137,12 +222,47 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     private func handleRelocateLibrary(_ payload: [String: Any]) {
         guard let appState,
-              let path = payload["path"] as? String, !path.isEmpty,
+              let path = payload["path"] as? String, BridgeInputLimits.isAcceptablePath(path),
               let modeRaw = payload["mode"] as? String,
               let mode = LibraryRelocationMode(rawValue: modeRaw) else {
             AppLogger.error("Bridge: relocateLibrary rejected — invalid payload")
             emitter.emitLibraryRelocated(result: LibraryRelocationResult(
                 mode: .switchOnly, newRoot: "", message: "Invalid relocation request."))
+            return
+        }
+        // Without an admin session (only possible on the "library not found"
+        // screen) just the safe recoveries run (BA-2).
+        guard BridgeAuthorization.isRelocationModeAllowed(
+            mode,
+            isAdmin: appState.isAdminSession,
+            libraryHasVideos: !appState.library.allVideos.isEmpty
+        ) else {
+            AppLogger.error("Bridge: relocateLibrary refused — \(mode.rawValue) needs an admin session")
+            emitter.emitLibraryRelocated(result: LibraryRelocationResult(
+                mode: mode, newRoot: "", message: BridgeCopy.deniedMessage))
+            return
+        }
+        // Never while a video is being watched (player open, or its 120 s
+        // grace). Swift's own gate decides; nothing from JS is consulted.
+        // `libraryRelocated` makes the UI close its modal and show the text
+        // as a toast.
+        if appState.downloadGate.isWatching {
+            AppLogger.info("Bridge: relocateLibrary refused — a video is being watched")
+            emitter.emitLibraryRelocated(result: LibraryRelocationResult(
+                mode: mode, newRoot: "",
+                message: BridgeCopy.relocationRefusedWhileWatching(
+                    playerVisible: appState.downloadGate.isPlayerVisible)))
+            return
+        }
+        // Only the folder the human chose in the native picker, once, and
+        // recently (SEC-02).
+        if !BridgeAuthorization.isPickFresh(pickedAt: pickedFolderAt, now: ProcessInfo.processInfo.systemUptime) {
+            pickedFolder.clear()
+        }
+        guard pickedFolder.consume(path) else {
+            AppLogger.error("Bridge: relocateLibrary rejected — the path was not chosen in the folder picker")
+            emitter.emitLibraryRelocated(result: LibraryRelocationResult(
+                mode: mode, newRoot: "", message: "Choose the new library folder again to continue."))
             return
         }
         Task { [weak self] in
@@ -151,11 +271,18 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             self.emitter.emitLibraryRelocated(result: result)
             self.emitter.emitStateUpdate(appState)
         }
-        _ = appState
     }
 
     private func handleVerifyLibrary() {
         guard let appState else { return }
+        // Class B work (file scan, ffmpeg follow-ups): never starts while the
+        // player is up. The panel covers the UI, so this only trips on a stray
+        // or forged message.
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("Bridge: verifyLibrary deferred — the player is open")
+            emitter.emitToast("The library check will be available once the video is closed.", kind: "info")
+            return
+        }
         emitter.emitLibraryScanStarted()
         Task { [weak self] in
             guard let self, let appState = self.appState else { return }
@@ -163,7 +290,6 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             self.emitter.emitLibraryScanCompleted(result: result)
             self.emitter.emitStateUpdate(appState)
         }
-        _ = appState
     }
 
     private func handleRevealLibraryFolder() {
@@ -178,31 +304,64 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     private func handleRecheckLibraryFolder() {
         guard let appState else { return }
+        let wasAvailable = appState.libraryFolderAvailable
         let available = appState.refreshLibraryFolderAvailability()
         if available {
             Task { [weak self] in
                 guard let self, let appState = self.appState else { return }
+                self.emitter.emitStateUpdate(appState)
+                // Same order as launch: reconcile files first (it adopts
+                // finished downloads), then resume what is still queued. The
+                // gate decides whether anything may actually start.
+                appState.downloadService.classifyLegacyFailures()
+                if appState.downloadGate.isWatching {
+                    // Verify stats every file on the disk a video is playing
+                    // from: it runs when watching ends (RA-5).
+                    appState.deferVerifyUntilIdle()
+                } else {
+                    let result = await appState.maintenance.verify(requeueMissing: true)
+                    self.emitter.emitLibraryScanCompleted(result: result)
+                }
                 await appState.downloadService.resumePendingDownloads()
                 self.emitter.emitStateUpdate(appState)
-                let result = await appState.maintenance.verify(requeueMissing: true)
-                self.emitter.emitLibraryScanCompleted(result: result)
-                self.emitter.emitStateUpdate(appState)
+                // This press noticed the reconnect before the shell's poll did,
+                // so the poll will see no change and skip its "library
+                // reconnected" sweep for new uploads (RB-4). Same entry, class B:
+                // it defers itself while a video is being watched.
+                if !wasAvailable {
+                    await appState.autoSyncSourceChannels(reason: "library reconnected")
+                    self.emitter.emitStateUpdate(appState)
+                }
             }
         } else {
             emitter.emitStateUpdate(appState)
         }
     }
 
+    /// Un-parks and re-queues every failed video (optionally one channel's).
+    /// A manual action: it resets attempts, so parked/cancelled ones come back
+    /// too. Whether anything starts is the gate's decision.
     private func handleRetryFailedDownloads(_ payload: [String: Any]) {
-        guard let appState else { return }
-        let channelId = (payload["channelId"] as? String).flatMap(UUID.init(uuidString:))
+        guard appState != nil else { return }
+        // Absent = every channel (Settings' button). A channel id that is
+        // present but unusable must NOT widen to "every channel" (RB-6).
+        let channelId: UUID?
+        switch BridgeInputLimits.optionalUUID(payload["channelId"]) {
+        case .absent:
+            channelId = nil
+        case .valid(let id):
+            channelId = id
+        case .invalid:
+            AppLogger.error("Bridge: retryFailedDownloads rejected — invalid channelId")
+            return
+        }
         Task { [weak self] in
             guard let self, let appState = self.appState else { return }
             let n = await appState.downloadService.retryFailedDownloads(channelId: channelId)
             AppLogger.info("retryFailedDownloads: re-queued \(n) video(s)")
             self.emitter.emitStateUpdate(appState)
+            self.emitter.noteQueueActivity()
         }
-        _ = appState
     }
 
     // MARK: - Playback
@@ -223,9 +382,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let pidStr = payload["profileId"] as? String,
               let pid = UUID(uuidString: pidStr),
-              let name = payload["name"] as? String,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              name.count <= 60 else { return }
+              let rawName = payload["name"] as? String,
+              let name = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxPlaylistNameLength) else { return }
         let playlist = appState.createPlaylist(profileId: pid, name: name)
         emitter.emitPlaylistUpserted(playlist)
     }
@@ -234,9 +392,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let idStr = payload["playlistId"] as? String,
               let id = UUID(uuidString: idStr),
-              let name = payload["name"] as? String,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              name.count <= 60 else { return }
+              let rawName = payload["name"] as? String,
+              let name = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxPlaylistNameLength) else { return }
         appState.renamePlaylist(id: id, name: name)
         if let pl = appState.playlists.first(where: { $0.id == id }) {
             emitter.emitPlaylistUpserted(pl)
@@ -290,8 +447,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let plidStr = payload["playlistId"] as? String,
               let plid = UUID(uuidString: plidStr),
-              let rawIds = payload["videoIds"] as? [String] else { return }
-        let ids = rawIds.compactMap(UUID.init(uuidString:))
+              let rawIds = payload["videoIds"] as? [String],
+              let ids = BridgeInputLimits.uuidList(rawIds) else { return }
         appState.reorderPlaylist(playlistId: plid, videoIds: ids)
         emitter.emitPlaylistVideosUpdated(playlistId: plid, videoIds: appState.playlistVideos[plid] ?? [])
     }
@@ -337,6 +494,9 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
     private func handleDismissPINEntry() {
         guard let appState else { return }
         appState.showPINEntry = false
+        // A cancelled "Edit" prompt must not turn the next PIN entry into the
+        // edit layer.
+        appState.pendingPinAction = .admin
         emitter.emitStateUpdate(appState)
     }
 
@@ -357,18 +517,30 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
         // A "ready" video whose file vanished (drive swapped, deleted in
         // Finder) would otherwise open a black player. Put it back in the
-        // download queue and tell the UI.
+        // download queue SILENTLY: the person who tapped is usually a child,
+        // so the toast is neutral; only an admin session gets the detail
+        // (AC-6). When the whole library folder is gone it is the volume that
+        // is missing, not this video: nothing is re-queued.
         if video.isPlayable, !FileManager.default.fileExists(atPath: video.localFilePath) {
             AppLogger.error("playVideo: file missing for \(video.title) at \(video.localFilePath)")
+            let libraryReachable = appState.refreshLibraryFolderAvailability()
+            let isAdmin = appState.isAdminSession
+            guard libraryReachable else {
+                emitter.emitStateUpdate(appState)
+                emitter.emitToast(BridgeCopy.videoUnavailableForViewer, kind: "info")
+                return
+            }
             Task { [weak self] in
                 guard let self, let appState = self.appState else { return }
-                if let updated = await appState.markVideoMissing(video) {
+                // nil = the app declined to re-queue it (library not fully
+                // loaded, folder gone, or a mass-missing hold): the parent's
+                // toast must not claim it was.
+                let updated = await appState.markVideoMissing(video)
+                if let updated {
                     self.emitter.emitVideosUpserted(channelId: updated.channelId, videos: [updated])
                 }
-                self.emitter.emitToast(
-                    "\"\(video.title)\" is missing from the library folder and has been re-queued for download.",
-                    kind: "warning"
-                )
+                let toast = BridgeCopy.missingFileToast(title: video.title, isAdmin: isAdmin, requeued: updated != nil)
+                self.emitter.emitToast(toast.message, kind: toast.kind)
             }
             return
         }
@@ -420,6 +592,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
                     // Not onboarding — an existing library is being moved.
                     // Route through the relocation flow instead of silently
                     // re-pointing new downloads and orphaning the old files.
+                    // The pick is what authorises the relocation (SEC-02).
+                    self.recordPickedFolder(path)
                     let analysis = await appState.maintenance.analyzeFolder(path)
                     self.emitter.emitLibraryFolderPicked(analysis: analysis)
                     return
@@ -466,6 +640,13 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     // M11 fix: Validate PIN format before saving.
     private func handleSetPIN(_ payload: [String: Any]) {
+        // First-run only (SEC-01): a PIN can never be replaced through the
+        // bridge. The dispatcher already requires `needsPINSetup`; this is the
+        // belt to that brace, checked against the stored PIN itself.
+        guard !PINService.hasPIN() else {
+            AppLogger.error("Bridge: setPIN rejected — a PIN already exists")
+            return
+        }
         guard let pin = payload["pin"] as? String,
               pin.count >= 4, pin.count <= 8,
               pin.allSatisfy({ $0.isNumber }) else {
@@ -518,43 +699,73 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     private func handleEndEditMode() {
         guard let appState else { return }
+        forgetPickedFolder()
         appState.endEditMode()
         emitter.emitIsEditingChanged(false)
     }
 
     private func handleExitEditorMode() {
         guard let appState else { return }
+        forgetPickedFolder()
         appState.exitEditorMode()
         emitter.emitAppModeChanged(mode: appState.appMode)
     }
 
     // MARK: - Channel CRUD
 
-    // M11 fix: Validate displayName length.
+    /// The YouTube reference typed for a source channel: nil when empty,
+    /// `.invalid` when it is not a real `UC…` id or a handle (a bare "UCLA…"
+    /// handle without its "@" counts as invalid: it would be routed to a
+    /// channel page that does not exist). Saying so now is kinder than a sync
+    /// error later.
+    private enum ChannelRefInput {
+        case absent
+        case valid(String)
+        case invalid
+    }
+
+    private static func channelRef(from raw: String?) -> ChannelRefInput {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return .absent }
+        return trimmed.isAcceptableTypedYouTubeChannelRef ? .valid(trimmed) : .invalid
+    }
+
+    private static let invalidChannelRefMessage =
+        "That YouTube channel ID doesn't look right. Use the @handle or the UC… ID from the channel's address."
+
+    // M11 fix: Validate displayName length (+ control characters, SEC-15).
     private func handleAddChannel(_ payload: [String: Any]) {
         guard let appState,
-              let displayName = payload["displayName"] as? String,
-              !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              displayName.count <= 100,
+              let rawName     = payload["displayName"] as? String,
+              let displayName = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxChannelNameLength),
               let typeStr     = payload["type"] as? String,
               let channelType = ChannelType(rawValue: typeStr) else {
             AppLogger.error("Bridge: addChannel rejected — invalid payload")
             return
         }
 
-        let emoji     = payload["emoji"]            as? String
-        let ytId      = (payload["youtubeChannelId"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let emoji = (payload["emoji"] as? String).flatMap(BridgeInputLimits.cleanEmoji).flatMap { $0.isEmpty ? nil : $0 }
+        let ytId: String?
+        switch Self.channelRef(from: payload["youtubeChannelId"] as? String) {
+        case .absent:
+            ytId = nil
+        case .valid(let ref):
+            ytId = ref
+        case .invalid:
+            // The channel is still created (the parent typed a name); only the
+            // unusable reference is left out so no sync can start from it.
+            ytId = nil
+            emitter.emitToast(Self.invalidChannelRefMessage, kind: "warning")
+        }
         // Folder name: slug of the display name, made unique across the
         // library so two channels never share (and never delete) each
         // other's files.
-        let folderName = appState.library.uniqueFolderName(base: displayName.trimmingCharacters(in: .whitespacesAndNewlines).slugified())
+        let folderName = appState.library.uniqueFolderName(base: displayName.slugified())
 
         let channel = Channel(
-            displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+            displayName: displayName,
             emoji: emoji,
             type: channelType,
-            youtubeChannelId: (ytId?.isEmpty == false) ? ytId : nil,
+            youtubeChannelId: ytId,
             folderName: folderName,
             sortOrder: (appState.channels.map { $0.sortOrder }.max() ?? -1) + 1
         )
@@ -568,11 +779,18 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         // insert (kicked off just above) always lands first — no FK race.
         // It also posts .channelSyncStateChanged, which drives the live
         // "Syncing…" indicator; we emit a full state update when it finishes.
-        if channelType == .source, let ytId, !ytId.isEmpty {
-            Task { [weak self] in
-                guard let self, let appState = self.appState else { return }
-                await appState.syncChannel(channel)
-                self.emitter.emitStateUpdate(appState)
+        // Class B work: not started while the player is up (the panel covers
+        // the UI, so this only trips on a stray message); the channel's next
+        // sync picks it up.
+        if channelType == .source, ytId != nil {
+            if appState.downloadGate.isPlayerVisible {
+                AppLogger.info("addChannel: first sync skipped — the player is open")
+            } else {
+                Task { [weak self] in
+                    guard let self, let appState = self.appState else { return }
+                    await appState.syncChannel(channel)
+                    self.emitter.emitStateUpdate(appState)
+                }
             }
         }
     }
@@ -587,20 +805,33 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         emitter.emitStateUpdate(appState)
     }
 
-    // M11 fix: Validate displayName length on update.
+    // M11 fix: Validate displayName length on update (+ control characters, SEC-15).
     private func handleUpdateChannel(_ payload: [String: Any]) {
         guard let appState,
               let idStr       = payload["id"] as? String,
               let channelId   = UUID(uuidString: idStr),
               var channel     = appState.channelById(channelId) else { return }
 
-        if let name = payload["displayName"] as? String,
-           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           name.count <= 100 { channel.displayName = name.trimmingCharacters(in: .whitespacesAndNewlines) }
-        if let emoji = payload["emoji"] as? String { channel.emoji = emoji.isEmpty ? nil : emoji }
-        if let ytId  = payload["youtubeChannelId"] as? String {
-            let trimmed = ytId.trimmingCharacters(in: .whitespacesAndNewlines)
-            channel.youtubeChannelId = trimmed.isEmpty ? nil : trimmed
+        if let rawName = payload["displayName"] as? String,
+           let name = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxChannelNameLength) {
+            channel.displayName = name
+        }
+        if let rawEmoji = payload["emoji"] as? String, let emoji = BridgeInputLimits.cleanEmoji(rawEmoji) {
+            channel.emoji = emoji.isEmpty ? nil : emoji
+        }
+        if let rawRef = payload["youtubeChannelId"] as? String {
+            switch Self.channelRef(from: rawRef) {
+            case .absent:
+                channel.youtubeChannelId = nil
+            case .valid(let ref):
+                channel.youtubeChannelId = ref
+            case .invalid:
+                // The WebUI re-sends the stored value on every edit: only a
+                // CHANGED, unusable reference is worth a message.
+                if rawRef.trimmingCharacters(in: .whitespacesAndNewlines) != channel.youtubeChannelId {
+                    emitter.emitToast(Self.invalidChannelRefMessage, kind: "warning")
+                }
+            }
         }
 
         appState.updateChannel(channel)
@@ -613,38 +844,55 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let channelIdStr = payload["channelId"] as? String,
               let channelId    = UUID(uuidString: channelIdStr),
-              let channel      = appState.channelById(channelId),
               let urls         = payload["urls"] as? [String] else { return }
+        // The channel may have been deleted (here or in another window) while
+        // the parent was pasting: say so instead of dropping the paste.
+        guard let channel = appState.channelById(channelId) else {
+            AppLogger.info("addVideoURLs: channel \(channelIdStr) no longer exists")
+            emitter.emitToast("That channel no longer exists, so the videos were not added.", kind: "warning")
+            return
+        }
 
-        // M11 fix: Cap the number of URLs per request to prevent abuse.
-        let cappedURLs = Array(urls.prefix(50))
+        // M11 fix: Cap the number of URLs per request to prevent abuse, and
+        // bound each URL (SEC-15). Anything that is not a plausible, clean URL
+        // is skipped, exactly like a URL that is not a YouTube video.
+        let cappedURLs = urls.prefix(BridgeInputLimits.maxURLsPerRequest)
         var addedVideos: [Video] = []
-        var seen = Set<String>()
+        // Video ids already in the channel, plus the ones accepted so far in
+        // this request (duplicates inside one paste are added once).
+        var knownIds = Set(appState.videosForChannel(channelId).map { $0.youtubeVideoId })
         var nextSortOrder = (appState.videosForChannel(channelId).map { $0.sortOrder }.max() ?? -1) + 1
-        for url in cappedURLs {
-            guard let videoId = url.trimmingCharacters(in: .whitespacesAndNewlines).youtubeVideoId,
-                  !videoId.isEmpty, seen.insert(videoId).inserted else { continue }
-            let alreadyAdded = appState.videosForChannel(channelId).contains { $0.youtubeVideoId == videoId }
-            if alreadyAdded { continue }
-            let video = Video(
+        var rejectedByLimits = 0
+        for raw in cappedURLs {
+            guard let url = BridgeInputLimits.acceptableVideoURL(raw) else {
+                rejectedByLimits += 1
+                continue
+            }
+            guard let videoId = url.youtubeVideoId,
+                  !videoId.isEmpty, knownIds.insert(videoId).inserted else { continue }
+            addedVideos.append(Video(
                 channelId: channelId,
                 youtubeVideoId: videoId,
                 title: "Video \(videoId)",
                 downloadState: .queued,
                 sortOrder: nextSortOrder
-            )
+            ))
             nextSortOrder += 1
-            appState.addVideo(video)
-            addedVideos.append(video)
         }
-        if !addedVideos.isEmpty {
-            emitter.emitVideosUpserted(channelId: channelId, videos: addedVideos)
-            let toEnqueue = addedVideos
-            Task {
-                for video in toEnqueue {
-                    await appState.downloadService.enqueue(video: video, channel: channel)
-                }
-            }
+        if rejectedByLimits > 0 || urls.count > cappedURLs.count {
+            AppLogger.info("addVideoURLs: \(rejectedByLimits) of \(cappedURLs.count) pasted URL(s) rejected as unusable text (too long or control characters), \(urls.count - cappedURLs.count) over the per-request cap of \(BridgeInputLimits.maxURLsPerRequest)")
+        }
+        guard !addedVideos.isEmpty else { return }
+
+        // ONE database transaction for the whole paste (it also lifts a
+        // source-channel exclusion when a deleted video is added back by hand),
+        // then ONE bulk enqueue. Whether anything starts is the gate's call.
+        appState.library.addVideos(addedVideos)
+        emitter.emitVideosUpserted(channelId: channelId, videos: addedVideos)
+        let toEnqueue = addedVideos
+        Task { [weak self] in
+            await appState.downloadService.enqueue(videos: toEnqueue, channel: channel)
+            self?.emitter.noteQueueActivity()
         }
     }
 
@@ -672,6 +920,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             if let updated = appState.videoById(videoId) {
                 self.emitter.emitVideosUpserted(channelId: updated.channelId, videos: [updated])
             }
+            self.emitter.noteQueueActivity()
         }
     }
 
@@ -698,8 +947,24 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
            LibraryPaths.normalize(fp) != LibraryPaths.normalize(current) {
             AppLogger.error("Bridge: saveSettings ignored downloadFolderPath change — use the relocation flow")
         }
+
+        // Download schedule (PLAN §3.4): validated as a whole. A bad window
+        // (out of range, or start == end) is ignored — BOTH minutes — and the
+        // parent is told; the other settings in the same save still apply.
+        let schedule = ScheduleSettingsValidator.validate(payload, current: appState.settings)
+        schedule.apply(to: &appState.settings)
+
         SettingsService.save(appState.settings)
+        // A schedule change takes effect immediately: raising or lowering the
+        // window while downloads run pauses or resumes them through the gate.
+        appState.downloadGate.configure(settings: appState.settings)
         emitter.emitSettingsUpdated(appState.settings)
+        emitter.emitDownloadGateChanged(appState)
+        if let message = schedule.toastMessage {
+            emitter.emitToast(message, kind: "warning")
+        }
+        // Keep-awake follows the new setting within a second.
+        emitter.noteQueueActivity()
     }
 
     // MARK: - Channel Sync
@@ -709,10 +974,52 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
               let channelIdStr = payload["channelId"] as? String,
               let channelId    = UUID(uuidString: channelIdStr),
               let channel      = appState.channelById(channelId) else { return }
+        // A manual check may run at any hour, but (class B) it never starts
+        // while the player is up. The panel covers the UI, so this only trips
+        // on a stray message.
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("syncChannel: skipped — the player is open")
+            emitter.emitToast("Checking for new videos will work once the video is closed.", kind: "info")
+            return
+        }
         Task { [weak self] in
             guard let self, let appState = self.appState else { return }
             await appState.syncChannel(channel)
             self.emitter.emitStateUpdate(appState)
+        }
+    }
+
+    /// Settings status card: "Check for new videos now". ONE sequential sweep
+    /// over every source channel (`autoSyncSourceChannels` already checks one
+    /// channel at a time and postpones itself while a video is watched), never
+    /// one listing per channel from JS. Like every class-B manual action it is
+    /// refused while the player is up.
+    private func handleSyncAllChannels() {
+        guard let appState else { return }
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("syncAllChannels: skipped — the player is open")
+            emitter.emitToast("Checking for new videos will work once the video is closed.", kind: "info")
+            return
+        }
+        // Inside the 2-minute grace after a video closed the sweep is
+        // postponed (and replayed by `resumeDeferredWork`): say so.
+        let postponed = appState.downloadGate.isWatching
+        if postponed { emitter.emitToast(BridgeCopy.manualCheckPostponed, kind: "info") }
+        let startedAt = appState.downloadGate.now
+        let videosBefore = appState.library.allVideos.count
+        Task { [weak self] in
+            guard let self, let appState = self.appState else { return }
+            await appState.autoSyncSourceChannels(reason: "manual", skipSyncedWithin: 0)
+            self.emitter.emitStateUpdate(appState)
+            // Postponed, interrupted by a video, or another sweep still
+            // running: no verdict yet.
+            guard !postponed, !appState.downloadGate.isWatching, appState.syncingChannelIds.isEmpty else { return }
+            // The sweep can outlast the grown-up's Admin session: the verdict
+            // talks about downloads, so a child must never see it.
+            guard appState.isAdminSession else { return }
+            let found = max(0, appState.library.allVideos.count - videosBefore)
+            let toast = BridgeCopy.manualCheckToast(channels: appState.channels, startedAt: startedAt, newVideos: found)
+            self.emitter.emitToast(toast.message, kind: toast.kind)
         }
     }
 
@@ -777,11 +1084,18 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
     // MARK: - Dependencies
 
     private func handleCheckDependencies() {
-        guard appState != nil else { return }
+        guard let appState else { return }
+        // Cheap, but it still launches a few processes: not while the player is up.
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("checkDependencies: skipped — the player is open")
+            return
+        }
         Task { [weak self] in
             guard let self, let appState = self.appState else { return }
             await appState.dependencyService.checkAll()
-            appState.dependencyStatus = appState.dependencyService.status
+            // Stores the status AND tells the gate: missing tools pause
+            // downloads, found tools lift that pause.
+            appState.applyDependencyStatus(appState.dependencyService.status, checked: true)
             await appState.downloadService.resolveToolPaths()
             self.emitter.emitStateUpdate(appState)
         }
@@ -803,19 +1117,31 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
 
     private func handleAddProfile(_ payload: [String: Any]) {
         guard let appState,
-              let name = payload["name"] as? String,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              name.count <= 60 else {
+              let rawName = payload["name"] as? String,
+              let name = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxProfileNameLength) else {
             AppLogger.error("Bridge: addProfile rejected — invalid name")
             return
         }
-        let emoji = payload["emoji"] as? String
-        let icon  = payload["icon"]  as? String
-        let color = payload["color"] as? String
-        let channelIds: [UUID] = (payload["channelIds"] as? [String])?
-            .compactMap(UUID.init(uuidString:)) ?? []
+        // Optional decorations: a value that fails validation is simply not applied.
+        let emoji = (payload["emoji"] as? String).flatMap(BridgeInputLimits.cleanEmoji).flatMap { $0.isEmpty ? nil : $0 }
+        let icon  = (payload["icon"]  as? String)
+            .flatMap { BridgeInputLimits.cleanToken($0, maxLength: BridgeInputLimits.maxIconLength) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let color = (payload["color"] as? String)
+            .flatMap { BridgeInputLimits.cleanToken($0, maxLength: BridgeInputLimits.maxColorLength) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let channelIds: [UUID]
+        if let rawIds = payload["channelIds"] as? [String] {
+            guard let parsed = BridgeInputLimits.uuidList(rawIds) else {
+                AppLogger.error("Bridge: addProfile rejected — too many channel ids")
+                return
+            }
+            channelIds = parsed
+        } else {
+            channelIds = []
+        }
         let profile = Profile(
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            name: name,
             emoji: emoji,
             icon: icon,
             color: color,
@@ -845,20 +1171,21 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
               let id = UUID(uuidString: raw),
               var profile = appState.profiles.first(where: { $0.id == id }) else { return }
 
-        if let name = payload["name"] as? String,
-           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           name.count <= 60 {
-            profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawName = payload["name"] as? String,
+           let name = BridgeInputLimits.cleanName(rawName, maxLength: BridgeInputLimits.maxProfileNameLength) {
+            profile.name = name
         }
-        if let emoji = payload["emoji"] as? String {
+        if let rawEmoji = payload["emoji"] as? String, let emoji = BridgeInputLimits.cleanEmoji(rawEmoji) {
             profile.emoji = emoji.isEmpty ? nil : emoji
         }
         // Use NSNull / explicit empty string as "clear" semantics from JS:
         // present-and-empty → nil, present-and-nonempty → set, absent → unchanged.
-        if let icon = payload["icon"] as? String {
+        if let rawIcon = payload["icon"] as? String,
+           let icon = BridgeInputLimits.cleanToken(rawIcon, maxLength: BridgeInputLimits.maxIconLength) {
             profile.icon = icon.isEmpty ? nil : icon
         }
-        if let color = payload["color"] as? String {
+        if let rawColor = payload["color"] as? String,
+           let color = BridgeInputLimits.cleanToken(rawColor, maxLength: BridgeInputLimits.maxColorLength) {
             profile.color = color.isEmpty ? nil : color
         }
         appState.updateProfile(profile)
@@ -883,8 +1210,8 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let raw = payload["profileId"] as? String,
               let id = UUID(uuidString: raw),
-              let rawIds = payload["channelIds"] as? [String] else { return }
-        let channelIds = rawIds.compactMap(UUID.init(uuidString:))
+              let rawIds = payload["channelIds"] as? [String],
+              let channelIds = BridgeInputLimits.uuidList(rawIds) else { return }
         appState.setProfileChannels(profileId: id, channelIds: channelIds)
         // Echo back the cleaned list (unknown/duplicate ids dropped) in the
         // order the UI sent so drag-reorder stays exact.

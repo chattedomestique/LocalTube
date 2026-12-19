@@ -1,7 +1,15 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useAppStore, type Toast } from '../store'
+import type { ToastKind } from '../types'
 
-const AUTO_DISMISS_MS = 6000
+// Problems stay up long enough to be read (they are the ones a parent acts
+// on); good news goes quickly. Hovering a toast holds it.
+const AUTO_DISMISS_MS: Record<ToastKind, number> = {
+  info: 6000,
+  success: 8000,
+  warning: 12000,
+  error: 12000,
+}
 
 /**
  * Bottom-centre stack of transient messages ("Video re-queued", "Library
@@ -33,10 +41,22 @@ export default function ToastHost() {
 }
 
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }) {
+  const [held, setHeld] = useState(false)
+
+  // `onDismiss` is a fresh arrow on every render of the host (any store update
+  // re-renders it); keep the latest in a ref so the timer is not restarted by
+  // unrelated state changes.
+  const dismissRef = useRef(onDismiss)
   useEffect(() => {
-    const id = window.setTimeout(onDismiss, AUTO_DISMISS_MS)
+    dismissRef.current = onDismiss
+  })
+
+  // The timer restarts from full length when the pointer leaves.
+  useEffect(() => {
+    if (held) return
+    const id = window.setTimeout(() => dismissRef.current(), AUTO_DISMISS_MS[toast.kind])
     return () => window.clearTimeout(id)
-  }, [onDismiss])
+  }, [held, toast.kind])
 
   const palette = {
     info:    { rgb: '96,165,250',  fg: '#bfdbfe' },
@@ -47,8 +67,10 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }
 
   return (
     <div
-      role="status"
+      role={toast.kind === 'error' ? 'alert' : 'status'}
       onClick={onDismiss}
+      onMouseEnter={() => setHeld(true)}
+      onMouseLeave={() => setHeld(false)}
       style={{
         pointerEvents: 'auto',
         maxWidth: 640,

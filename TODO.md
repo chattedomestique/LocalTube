@@ -9,20 +9,62 @@ Priority is rough: **P0** = ship soon, **P1** = next, **P2** = whenever,
 
 ---
 
+## Release 2026-12 — download gate & pipeline hardening (see PLAN_2026-12.md, AUDIT_2026-12.md)
+
+The owner's ask: downloads must never lag playback, run only 23:00–04:00,
+pause while a video is watched, and never lose a video.
+
+- [x] **★ Download gate** — one authority (`DownloadGate`) decides if work may
+      run: watching > library missing > tools missing > low disk > window.
+      Fails closed until configured. Window 23:00–04:00 (configurable in
+      Settings → Downloads).
+- [x] **★ Nothing downloads while a video is watched** *(proven by Linux tests and three adversarial reviews; Mac check pending, AUDIT_2026-12.md §8)* — the player panel
+      opening kills the whole yt-dlp/ffmpeg process tree (≤ 300 ms target),
+      keeps the `.part`, returns the item to the queue with progress; it
+      resumes by itself 120 s after the player closes.
+- [x] **★ Manual/automatic check for new videos any time** *(tested; Mac check pending)*; new videos are
+      queued immediately and downloaded in the window.
+- [x] **Pipeline airtight** *(loss matrix L1–L22 proven in AUDIT_2026-12.md §5; three adversarial rounds)* — stable `<id>-<uuid8>.mp4` names persisted at
+      start, ffprobe validation of every finished file, failure taxonomy +
+      backoff + circuit breaker, ordered column-scoped DB writes, orphan
+      reaper, deleted source-channel videos stay deleted, relocation merge
+      never deletes a good source, mass-missing hold on verify.
+- [x] **Security** *(reviewed; remaining hardening deferred, AUDIT §7)* — Swift-side bridge authorization (viewer cannot reach
+      admin messages), relocation bound to the native picker, id/URL/length
+      validation, containment-checked deletes, `--` before every URL (no `--ignore-config`: the owner's yt-dlp config keeps working).
+- [x] **WebUI Playback Mode** *(tested in a headless browser; GPU saving to be confirmed on the Mac)* — the WebView stops animating/compositing while
+      the native player is up; download status card/chip/popover; child
+      viewers never see download machinery.
+- [x] **CI** *(green on every push)* — Linux `core-tests` job runs the Foundation-only core
+      (`Scripts/typecheck-core.sh --test`) on every PR.
+- [ ] **Needs a Mac to confirm** — the checklist in AUDIT_2026-12.md §8 (nothing in this release has run on a real Mac yet).
+- [x] **Pause progress survives a relaunch** — `LibraryStore.persistDownloadQueued`
+      writes the paused progress; the `.part` and reserved path were already
+      persisted (test: P1a LM-9).
+- [x] **`downloaded_at` is persisted** by `finalizeDownload` (finish time, not
+      queue time).
+- [ ] **Deferred on purpose** (all need a Mac to verify): admin auto-lock,
+      PIN KDF/recovery redesign, WebView navigation lock, Sparkle gentle
+      reminders, `.part` leftover cleanup button, Swift 6 mode.
+
+---
+
 ## Features
 
 ### ★ Playlists / queue [P0]
-- [ ] Right-side slide-out tray that holds the current queue.
-- [ ] **Add to queue** affordance on every video card (icon top-right
+- [x] Right-side slide-out tray that holds the current queue.
+- [x] **Add to queue** affordance on every video card (icon top-right
       corner of the card — distinct from the favorite heart top-left).
-- [ ] In-tray: drag-reorder, remove individual videos, **Clear queue**
+- [x] In-tray: drag-reorder, remove individual videos, **Clear queue**
       button with confirmation modal.
-- [ ] Queue persists across app launches per profile (DB-backed, not
+- [x] Queue persists across app launches per profile (DB-backed, not
       `localStorage` — survives reinstall, syncs across UI mounts).
-- [ ] Support **multiple named playlists** per profile (Recently Added,
+- [x] Support **multiple named playlists** per profile (Recently Added,
       Bedtime, Roadtrip…). Save current queue as a named playlist;
       load a saved playlist into the queue.
-- [ ] Auto-advance through the queue while playing.
+- [x] Auto-advance through the queue while playing.
+(Verified present in code during the 2026-12 triage: `QueueTray.tsx`,
+`Models/Playlist.swift`, `AppState` playlist API, `PlayerOverlayController`.)
 
 **Approach.** New `playlists` + `playlist_videos` tables. Bridge events:
 `playlistUpserted`, `playlistRemoved`, `playlistVideosUpdated`. React store
@@ -34,10 +76,11 @@ video" → if queue has a next item, play it.
 ### ★ Auto-playback options [P0]
 Per-profile preference for what happens when a video ends in channel-view
 playback (i.e. NOT in queue playback):
-- [ ] **Repeat** currently-playing video
-- [ ] **Sequential** — play next video in the channel
-- [ ] **Random** — pick a random video from the channel
-- [ ] **Exit** — return to channel view (current behavior)
+- [x] **Repeat** currently-playing video
+- [x] **Sequential** — play next video in the channel
+- [x] **Random** — pick a random video from the channel
+- [x] **Exit** — return to channel view (current behavior)
+(`AppState.PlaybackMode`, `Profile.autoPlaybackMode`, selector in `Library.tsx`.)
 
 **Approach.** Per-profile setting (`profile_settings` table or JSON blob
 on profile). Default = Exit. Surface as a small selector in the player
@@ -121,11 +164,13 @@ Right now search only matches `title`. We don't store tags yet.
       assigned channels.
 
 ### Background channel sync [P2]
-- [x] Re-sync of all source channels on every launch and at local
-      midnight while the app is open (`AppDelegate.observeMidnight`,
-      `AppState.autoSyncSourceChannels`).
-- [ ] Configurable interval.
-- [ ] Manual setting: "Auto-sync interval".
+- [x] Re-sync of all source channels on every launch and whenever the
+      download window opens (23:00 by default) while the app is open
+      (`DownloadGate.onWindowOpened` → `AppState.autoSyncSourceChannels`;
+      replaced the midnight observer in 2026-12). Deferred while a video
+      is being watched and replayed when watching ends.
+- ~~Configurable interval / "Auto-sync interval" setting.~~ Obsolete: it
+      would fight the download window. The window start is the schedule.
 - [ ] Visible "Last synced" timestamp on each channel card (we already
       store `lastSyncedAt`).
 
@@ -146,13 +191,11 @@ Right now search only matches `title`. We don't store tags yet.
       videos, add channel, edit profile, banner upload picker) unmounts
       instantly. Wrap them all in `MountWithExit` or build a generic
       `<Modal show={...}>` wrapper.
-- [ ] **No active-download chip in library top bar.** Got dropped in
-      the navigation refactor. Bring it back (small, top-bar-right next
-      to the profile chip), so viewers can see "still downloading…"
-      without entering editor mode.
-- [ ] **Search input loses focus on render.** When typing fast, store
-      updates can re-mount the search input region. Add `key={channel.id}`
-      to the input or move the search state up a level.
+- [x] **Active-download chip in library top bar.** Present
+      (`Library.tsx`, `EditorShell.tsx`); 2026-12 extends it with
+      paused/scheduled states and hides it from child viewers.
+- ~~**Search input loses focus on render.**~~ Not reproducible: the input
+      is a stable element with no remount path (2026-12 triage).
 - [ ] **Player doesn't remember volume across sessions.** Persist
       `player.volume` to localStorage / UserDefaults, restore on launch.
 - [ ] **Reduce-motion not respected.** `NSWorkspace.shouldReduceMotion`
@@ -210,12 +253,12 @@ Right now search only matches `title`. We don't store tags yet.
       of truth for the wire format.
 
 ### Tests [P1]
-- [ ] **Zero unit tests currently exist.** Highest-value places to add
-      coverage:
-      - `DatabaseMigrations` — round-trip migrations against an
-        in-memory DB
-      - `LibraryStore` CRUD — channels, videos, profiles, favorites
-      - `ChannelSyncService.fetchVideoList` — mock yt-dlp output
+- [x] **Core unit tests exist** (2026-12): `Scripts/typecheck-core.sh --test`
+      runs the Foundation-only core on Linux — ~2,350 checks incl. real
+      process trees, real ffmpeg/ffprobe, a fake yt-dlp end to end, a
+      v9→v10 migration, ordered DB writes. Runs in CI (`core-tests` job).
+- [ ] Still uncovered: AppKit/WebKit/AVKit code (needs a Mac), and:
+      - `ChannelSyncService.fetchVideoList` against *real* yt-dlp output
       - React reducer (`store.ts applyBridgeEvent`) — all diff events
 - [ ] Smoke test in CI: build the .app, launch it headless, verify
       window opens.
@@ -256,12 +299,13 @@ Right now search only matches `title`. We don't store tags yet.
       videos (needs the YouTube id — parse it from a `.info.json` if we
       start writing one with `--write-info-json`).
 - [ ] Relocation progress per file (currently per channel).
-- [ ] Unit tests for `LibraryPaths` and `DatabaseService.rewritePathPrefix`.
+- [x] Unit tests for `LibraryPaths` (containment/safe-delete) — 2026-12.
+- [ ] Unit tests for `DatabaseService.rewritePathPrefix`.
 
 ## Notes on approach
 
 - **Migrations are append-only** — never edit an existing one. We're
-  at 7; the next one is 8.
+  at 10; the next one is 11.
 - **All bridge mutations** should emit a typed diff event (not
   `emitStateUpdate`) per the pattern in `BridgeEventEmitter`.
 - **State changes for the active profile** must be keyed by

@@ -1,6 +1,7 @@
 import { Component, useEffect, type ReactNode, type ErrorInfo } from 'react'
 import { AppStoreProvider, useAppStore } from './store'
 import { useThumbnailPreloader } from './lib/useThumbnailPreloader'
+import { usePlaybackMode } from './lib/usePlaybackMode'
 import Onboarding from './screens/Onboarding'
 import PINSetup from './screens/PINSetup'
 import PINEntry from './screens/PINEntry'
@@ -70,7 +71,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
             </svg>
           </div>
           <h2 style={{ fontSize: 20, fontWeight: 700, margin: 0 }}>Something went wrong</h2>
-          <p style={{ fontSize: 13, color: '#8e8e99', textAlign: 'center', maxWidth: 320, margin: 0 }}>
+          <p style={{ fontSize: 13, color: 'var(--text-secondary, #a9a9b4)', textAlign: 'center', maxWidth: 320, margin: 0 }}>
             {this.state.error?.message ?? 'An unexpected error occurred.'}
           </p>
           <button
@@ -128,7 +129,7 @@ function LibraryLoadError({ message }: { message: string }) {
 }
 
 function AppContent() {
-  const { state, nav, navigateTo, libraryUI } = useAppStore()
+  const { state, nav, navigateTo, libraryUI, postPinNav, setPostPinNav } = useAppStore()
   const {
     isOnboarding, needsPINSetup, showPINEntry, appMode, profiles, activeProfileId,
     libraryFolderAvailable, libraryLoadError,
@@ -139,6 +140,17 @@ function AppContent() {
   // decoded — kills the scroll-time pop-in.
   useThumbnailPreloader(state.videos)
 
+  // Playback Mode (PLAN D13): while a video plays in the native panel, mirror
+  // that to <html data-playback="on"> so index.css pauses animations, drops
+  // blurs and hides the page, and AmbientBackground stops its timer. Must run
+  // before any early return below.
+  usePlaybackMode(state.nowPlayingVideoId, {
+    videos: state.videos,
+    channels: state.channels,
+    downloadGate: state.downloadGate,
+    settings: state.settings,
+  })
+
   // ── Mode-driven auto-navigation ────────────────────────────────────────
   // Entering editor mode always lands you on the Editor shell (Channels
   // tab by default). Exiting always returns you to the library (or the
@@ -147,11 +159,15 @@ function AppContent() {
   // editor mode and you had to know about a separate "Manage" button.
   useEffect(() => {
     if (appMode === 'editor' && !EDITOR_TAB_SCREENS.has(nav.screen)) {
-      navigateTo({ screen: 'editor' })
+      // The picker's "Settings" button asked to land somewhere other than the
+      // Editor tab once the PIN is accepted (BA-10).
+      const wanted = postPinNav && EDITOR_TAB_SCREENS.has(postPinNav.screen) ? postPinNav : { screen: 'editor' as const }
+      navigateTo(wanted)
+      if (postPinNav) setPostPinNav(undefined)
     } else if (appMode === 'viewer' && EDITOR_TAB_SCREENS.has(nav.screen)) {
       navigateTo({ screen: 'library' })
     }
-  }, [appMode, nav.screen, navigateTo])
+  }, [appMode, nav.screen, navigateTo, postPinNav, setPostPinNav])
 
   // Full-screen flows
   if (libraryLoadError) {
@@ -168,10 +184,16 @@ function AppContent() {
 
   // Configured folder is unreachable (drive unplugged). Block everything
   // — playback, downloads, edits — until it's back or relocated.
+  // The parent's way in is the PIN (Admin mode menu item), so the PIN prompt
+  // must be reachable here: LibraryUnavailable shows the child a plain "ask a
+  // grown-up" screen and keeps the technical text and Locate for admins.
   if (!libraryFolderAvailable) {
     return (
       <>
         <LibraryUnavailable />
+        <MountWithExit show={showPINEntry}>
+          <PINEntry />
+        </MountWithExit>
         {libraryUI.pendingFolderAnalysis && <RelocateLibraryModal />}
         <ToastHost />
       </>
@@ -194,14 +216,14 @@ function AppContent() {
       </EditorShell>
     )
   } else {
+    // Only the library and a channel are viewer screens. Settings (the
+    // download machinery, the library path, the tool status), the Editor and
+    // Profiles must never render without the admin shell, not even for the
+    // frame before the effect above sends a stale `nav` back to the library:
+    // they fall through to the default.
     switch (nav.screen) {
-      case 'channel':  screen = <Channel />;  break
-      case 'settings': screen = <Settings />; break  // viewer-mode fallback
-      case 'editor':   screen = <Library />;  break  // safety: viewer w/ stale nav
-      case 'profiles': screen = <Library />;  break  // safety: viewer w/ stale nav
-      case 'library':
-      default:
-        screen = <Library />
+      case 'channel': screen = <Channel />; break
+      default:        screen = <Library />
     }
   }
 

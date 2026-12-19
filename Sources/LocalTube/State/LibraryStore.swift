@@ -785,7 +785,9 @@ final class LibraryStore {
         duration: Double, thumbnailVersion: Int,
         retryDelays: [TimeInterval] = [1, 2, 4]
     ) async throws -> Bool {
+        let finishedAt = Date()
         guard updateVideoDownloadFields(id: id, { v in
+            v.downloadedAt = finishedAt
             v.downloadState = .ready
             v.downloadProgress = 1.0
             v.localFilePath = path
@@ -801,7 +803,8 @@ final class LibraryStore {
             do {
                 try await database.finalizeDownload(
                     id: id, path: path, thumbnailPath: thumbnailPath,
-                    duration: duration, thumbnailVersion: thumbnailVersion
+                    duration: duration, thumbnailVersion: thumbnailVersion,
+                    downloadedAt: finishedAt
                 )
             } catch DatabaseError.unexpectedRowCount(_, _, _, 0) {
                 // Deleted after the memory check: nothing to persist, and

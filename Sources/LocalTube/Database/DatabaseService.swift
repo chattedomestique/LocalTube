@@ -550,9 +550,12 @@ actor DatabaseService {
     }
 
     /// Success: ready + final paths + duration, failure bookkeeping reset.
+    /// `downloadedAt` is the moment the file finished, so "last download
+    /// finished" survives a relaunch instead of showing the queue time.
     func finalizeDownload(
         id: UUID, path: String, thumbnailPath: String,
-        duration: Double, thumbnailVersion: Int
+        duration: Double, thumbnailVersion: Int,
+        downloadedAt: Date = Date()
     ) throws {
         try runScopedUpdate(
             operation: "finalizeDownload", id: id,
@@ -560,7 +563,7 @@ actor DatabaseService {
             UPDATE videos SET download_state='ready', download_progress=1.0,
                 local_file_path=?, thumbnail_path=?, duration_seconds=?,
                 thumbnail_version=?, download_error=NULL, error_kind=NULL,
-                attempt_count=0, next_attempt_at=NULL
+                attempt_count=0, next_attempt_at=NULL, downloaded_at=?
             WHERE id=?;
             """
         ) { stmt in
@@ -568,7 +571,8 @@ actor DatabaseService {
             self.bind(stmt: stmt, index: 2, text: thumbnailPath)
             sqlite3_bind_double(stmt, 3, duration)
             sqlite3_bind_int64(stmt, 4, Int64(thumbnailVersion))
-            self.bind(stmt: stmt, index: 5, text: id.uuidString)
+            sqlite3_bind_double(stmt, 5, downloadedAt.timeIntervalSince1970)
+            self.bind(stmt: stmt, index: 6, text: id.uuidString)
         }
     }
 

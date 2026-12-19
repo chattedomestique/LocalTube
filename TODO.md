@@ -31,7 +31,7 @@ pause while a video is watched, and never lose a video.
       never deletes a good source, mass-missing hold on verify.
 - [ ] **Security** *(pending verification)* — Swift-side bridge authorization (viewer cannot reach
       admin messages), relocation bound to the native picker, id/URL/length
-      validation, containment-checked deletes, `--ignore-config` and `--`.
+      validation, containment-checked deletes, `--` before every URL (no `--ignore-config`: the owner's yt-dlp config keeps working).
 - [ ] **WebUI Playback Mode** *(pending verification)* — the WebView stops animating/compositing while
       the native player is up; download status card/chip/popover; child
       viewers never see download machinery.

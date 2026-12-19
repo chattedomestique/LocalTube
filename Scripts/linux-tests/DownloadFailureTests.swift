@@ -89,6 +89,12 @@ func runDownloadFailureTests() {
     checkEqual(kind(["ERROR: No space left on device"], exit: -2, stalled: true), .environment, "specific text beats the stall flag")
 
     suite("userMessage")
+    // A missing JavaScript runtime is not fixed by updating yt-dlp: the message says which it is.
+    let jsMsg = DownloadFailureClassifier.userMessage(
+        for: .toolOutdated, errorLines: ["ERROR: No supported JavaScript runtime could be found"])
+    check(jsMsg.lowercased().contains("javascript runtime"), "JS-runtime failure names the runtime: \(jsMsg)")
+    check(DownloadFailureClassifier.userMessage(for: .toolOutdated, errorLines: ["ERROR: nsig extraction failed"])
+            .contains("out of date"), "other tool failures still say out of date")
     check(!DownloadFailureClassifier.userMessage(for: .transient, errorLines: []).isEmpty)
     checkEqual(DownloadFailureClassifier.userMessage(for: .transient, errorLines: ["ERROR: boom"]), "boom")
     check(DownloadFailureClassifier.userMessage(for: .transient, errorLines: [String(repeating: "x", count: 500)]).count <= 200)

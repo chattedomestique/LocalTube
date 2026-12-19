@@ -127,7 +127,13 @@ enum DownloadFailureClassifier {
             return isOffline(errorLines: errorLines)
                 ? "No internet connection. Will retry later."
                 : "Cannot write to the library folder, or a required tool is missing."
-        case .toolOutdated: return "yt-dlp looks out of date. Update it and try again."
+        case .toolOutdated:
+            // A missing JavaScript runtime is not fixed by updating yt-dlp, so
+            // say which one it is; the parent UI keys its advice off this text.
+            let jsMissing = errorLines.contains { $0.lowercased().contains("javascript runtime") }
+            return jsMissing
+                ? "yt-dlp needs a JavaScript runtime (such as Deno or Node) to read this video."
+                : "yt-dlp looks out of date. Update it and try again."
         case .corrupt:      return "The downloaded file failed validation."
         case .cancelled:    return "Cancelled."
         case .transient:

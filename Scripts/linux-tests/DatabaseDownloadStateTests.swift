@@ -141,9 +141,13 @@ func runDatabaseDownloadStateTests() async {
         try await db.updateResumePosition(videoId: v.id, seconds: 77)
         try await db.markFailed(id: v.id, kind: "transient", message: "x", attemptCount: 2,
                                 lastAttemptAt: Date(), nextAttemptAt: Date())
+        let finishedAt = Date(timeIntervalSince1970: 1_800_000_123)
         try await db.finalizeDownload(id: v.id, path: "/lib/x/finalAAAAAA-bbbb2222.mp4",
-                                      thumbnailPath: "/lib/x/finalAAAAAA.jpg", duration: 123.5, thumbnailVersion: 4)
+                                      thumbnailPath: "/lib/x/finalAAAAAA.jpg", duration: 123.5, thumbnailVersion: 4,
+                                      downloadedAt: finishedAt)
         let got = await dstOne(db, ch, v.id)
+        checkEqual(got?.downloadedAt.timeIntervalSince1970 ?? 0, 1_800_000_123,
+                   "the finish time is persisted, not the queue time")
         check(got?.downloadState == .ready)
         checkEqual(got?.downloadProgress ?? 0, 1.0)
         checkEqual(got?.localFilePath ?? "", "/lib/x/finalAAAAAA-bbbb2222.mp4")

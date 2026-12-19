@@ -74,3 +74,12 @@ the Sparkle key from the Keychain and pushing with your `gh` login.
 Every release is a tag + GitHub Release; install any older zip from the
 Releases page. Database compatibility notes and the backup snapshots the app
 takes before migrations are described in `AUDIT_2026-09.md`.
+
+Rolling **1.0.38 back to 1.0.37** is safe for the library (videos, files and
+playlists are untouched) but leaves the version-10 database columns in place,
+forgets exclusions (a deleted source-channel video can be queued again by the
+next check) and loses the download schedule, so 1.0.37 downloads around the
+clock again; upgrading again later restarts the schedule at the defaults
+(23:00–04:00, 5 GB free-space floor). The pre-migration snapshot is in the app's backups folder if you
+want the exact earlier database. Sparkle never offers a downgrade; reinstall
+the older zip by hand.

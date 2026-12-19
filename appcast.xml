@@ -8,6 +8,19 @@
         <description>LocalTube changelog</description>
         <language>en</language>
         <item>
+            <title>LocalTube 1.0.38</title>
+            <sparkle:version>39</sparkle:version>
+            <sparkle:shortVersionString>1.0.38</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <pubDate>Sat, 19 Dec 2026 04:21:58 +0000</pubDate>
+            <enclosure
+                url="https://github.com/chattedomestique/LocalTube/releases/download/v1.0.38/LocalTube-1.0.38.zip"
+                length="2858879"
+                type="application/octet-stream"
+                sparkle:edSignature="vEEset9NdtUi2UY+ReusfZHkK975wOaJGzwwu5XtfW7DQj6UbBYDO5uGZrvHH4XqQb9cSyDZ6fMoqoEkXBkYBw==" />
+        </item>
+
+        <item>
             <title>LocalTube 1.0.37</title>
             <sparkle:version>38</sparkle:version>
             <sparkle:shortVersionString>1.0.37</sparkle:shortVersionString>
@@ -19,7 +32,6 @@
                 type="application/octet-stream"
                 sparkle:edSignature="854UMhklibfMWVinKvE4LJWzTdi7tqq6uG1HtGro/7e40KN5Q9uVeH04QhANdlVMMadX6nmGKC4jnMToxON1Aw==" />
         </item>
-
         <item>
             <title>LocalTube 1.0.36</title>
             <sparkle:version>37</sparkle:version>

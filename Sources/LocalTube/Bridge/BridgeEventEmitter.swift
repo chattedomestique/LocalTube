@@ -559,10 +559,8 @@ extension AppState {
             "showPINEntry":  showPINEntry,
             "editorRemainingSeconds": editorRemainingSeconds,
             "settings": settings.bridgePayload(),
-            "dependencyStatus": [
-                "ytDlp":  dependencyStatus.ytDlp,
-                "ffmpeg": dependencyStatus.ffmpeg,
-            ],
+            // ytDlp / ffmpeg as before, plus ytDlpVersion (null when unknown).
+            "dependencyStatus": dependencyStatus.bridgePayload,
             "libraryFolderAvailable": libraryFolderAvailable,
             "isScanning": maintenance.isScanning,
             "isRelocating": maintenance.isRelocating,

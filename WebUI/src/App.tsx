@@ -216,17 +216,14 @@ function AppContent() {
       </EditorShell>
     )
   } else {
+    // Only the library and a channel are viewer screens. Settings (the
+    // download machinery, the library path, the tool status), the Editor and
+    // Profiles must never render without the admin shell, not even for the
+    // frame before the effect above sends a stale `nav` back to the library:
+    // they fall through to the default.
     switch (nav.screen) {
-      case 'channel':  screen = <Channel />;  break
-      // Settings carries the download machinery, the library path and the
-      // dependency status: never render it for the viewer, not even for the
-      // frame before the effect above sends them back to the library.
-      case 'settings': screen = <Library />;  break
-      case 'editor':   screen = <Library />;  break  // safety: viewer w/ stale nav
-      case 'profiles': screen = <Library />;  break  // safety: viewer w/ stale nav
-      case 'library':
-      default:
-        screen = <Library />
+      case 'channel': screen = <Channel />; break
+      default:        screen = <Library />
     }
   }
 

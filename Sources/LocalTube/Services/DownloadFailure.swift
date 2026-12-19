@@ -42,9 +42,12 @@ enum DownloadFailureKind: String, Sendable, Codable, Equatable, CaseIterable {
 
 enum DownloadFailureClassifier {
 
-    // Mirrors ShellRunner.launchFailedExitCode / stalledExitCode. Duplicated
-    // on purpose so this file stays free of any dependency on the runner.
-    private static let launchFailedExitCode: Int32 = -1
+    // Mirror ShellRunner.launchFailedExitCode / notLaunchedExitCode. Duplicated
+    // on purpose so this file stays free of any dependency on the runner (a
+    // test pins that the values still agree).
+    static let launchFailedExitCode: Int32 = -1
+    /// `ShellRunner.stream`'s report when `shouldLaunch` said no: nothing ran.
+    static let notLaunchedExitCode: Int32 = -3
 
     /// Classifies a failed yt-dlp run from its collected ERROR (and a few
     /// WARNING) lines. Matching is case-insensitive substring matching with
@@ -59,10 +62,16 @@ enum DownloadFailureClassifier {
     /// video. `wasStalled` (inactivity watchdog) is transient unless the
     /// output says something more specific.
     static func classify(errorLines: [String], exitCode: Int32?, wasStalled: Bool) -> DownloadFailureKind {
+        // The runner refused the spawn (the player opened, the window closed):
+        // nothing ran, so this is a pause and never a failure. The engine maps
+        // it to a suspend before classifying; this keeps any other caller from
+        // counting it against a video or the breaker.
+        if exitCode == notLaunchedExitCode && errorLines.isEmpty { return .cancelled }
+
         let text = normalized(errorLines)
         func has(_ needles: [String]) -> Bool { needles.contains { text.contains($0) } }
 
-        if has(environmentSignatures) { return .environment }
+        if has(environmentSignatures) || has(offlineSignatures) { return .environment }
         if has(rateLimitSignatures) { return .rateLimited }
         if has(scheduledSignatures) { return .scheduled }
         if has(permanentSignatures) { return .permanent }
@@ -88,6 +97,18 @@ enum DownloadFailureClassifier {
         return true
     }
 
+    /// True when the run died because the Mac has no working internet (DNS
+    /// cannot resolve, no route): an offline night must not be blamed on the
+    /// video. Such a failure is `.environment` and systemic: the video stays
+    /// queued with its attempt budget untouched and the breaker holds the queue
+    /// until a probe gets through (CG-12). A line that ALSO names a disk or
+    /// permission problem is that problem instead.
+    static func isOffline(errorLines: [String]) -> Bool {
+        let text = normalized(errorLines)
+        guard offlineSignatures.contains(where: { text.contains($0) }) else { return false }
+        return !environmentSignatures.contains(where: { text.contains($0) })
+    }
+
     private static func normalized(_ lines: [String]) -> String {
         lines.joined(separator: "\n")
             .replacingOccurrences(of: "\u{2019}", with: "'")
@@ -102,7 +123,10 @@ enum DownloadFailureClassifier {
         case .permanent:    return "This video is not available on YouTube."
         case .scheduled:    return "Not released yet. Will try again later."
         case .rateLimited:  return "YouTube is limiting requests. Will retry later."
-        case .environment:  return "Cannot write to the library folder, or a required tool is missing."
+        case .environment:
+            return isOffline(errorLines: errorLines)
+                ? "No internet connection. Will retry later."
+                : "Cannot write to the library folder, or a required tool is missing."
         case .toolOutdated: return "yt-dlp looks out of date. Update it and try again."
         case .corrupt:      return "The downloaded file failed validation."
         case .cancelled:    return "Cancelled."
@@ -141,6 +165,19 @@ enum DownloadFailureClassifier {
         "[errno 6]", "device not configured", "[errno 19]", "no such device",
         "could not be launched", "ffmpeg not found", "ffmpeg is not installed",
         "ffprobe and ffmpeg not found", "binary not found",
+    ] + offlineSignatures
+
+    /// The Mac is offline: DNS cannot resolve or there is no route. Python's
+    /// resolver errors are `[Errno -2/-3/-5]` on Linux and `[Errno 8]`
+    /// ("nodename nor servname provided") on macOS; the socket errors carry
+    /// their own text. Anything flakier than that (resets, timeouts, refused
+    /// connections) stays an ordinary per-video `transient`.
+    private static let offlineSignatures = [
+        "temporary failure in name resolution", "name or service not known",
+        "nodename nor servname", "no address associated with hostname",
+        "getaddrinfo failed", "failed to resolve", "could not resolve host",
+        "network is unreachable", "network is down", "no route to host",
+        "[errno -2]", "[errno -3]", "[errno -5]", "[errno 8]",
     ]
 
     /// Environment failures that are specific to one video's path: a root-

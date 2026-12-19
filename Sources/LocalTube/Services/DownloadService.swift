@@ -33,6 +33,9 @@ struct DownloadAttemptFailure: Error {
     /// (permission denied, I/O error on its file): that is counted against the
     /// video and must never starve the others (HB-1).
     var systemic: Bool = true
+    /// Only meaningful for a systemic `.environment`: the Mac has no internet
+    /// (DNS / no route). Held like a full disk, but only for so long (CG-12).
+    var offline: Bool = false
 }
 
 // MARK: - Download Service
@@ -63,6 +66,16 @@ struct DownloadAttemptFailure: Error {
 //    floor is also enforced while a download runs.
 //  • A missing ffprobe never fails or stalls a download: the file is then
 //    validated structurally and marked ready.
+//  • An offline Mac is a systemic `.environment` failure, like a full disk:
+//    the video stays queued with its attempt budget untouched and the breaker
+//    holds the queue until a probe gets through (CG-12). The hold is bounded
+//    (`maxOfflineHolds` in a row, no download finishing in between): past it
+//    the video fails visibly as a connection failure instead of waiting
+//    silently for ever.
+//  • Nothing starts before the library database has loaded (LC-8).
+//  • Every kill goes through ONE process-table snapshot for all trees (gate
+//    pause, wake, delete, quit), and every helper spawn carries a
+//    `shouldLaunch` that reads only a thread-safe latch.
 
 @Observable
 @MainActor
@@ -101,6 +114,13 @@ final class DownloadService {
     /// is pending or the disk is low (LC-1).
     @ObservationIgnored
     var maintenanceInterval: TimeInterval = 60
+    /// How many offline failures in a row (no download finished in between) a
+    /// video is held for without being charged: an offline night costs nothing,
+    /// but a network that stays unreachable (a router that blocks YouTube at
+    /// bedtime) must not leave the video waiting silently for ever. Past this,
+    /// the video fails visibly as an ordinary connection failure.
+    @ObservationIgnored
+    var maxOfflineHolds = 6
     /// After a wake from sleep the stopped downloads wait this long before
     /// they restart, so Wi-Fi is back (SC-2). Tests use 0.
     @ObservationIgnored
@@ -138,6 +158,7 @@ final class DownloadService {
     private var lastFreeSample: Date?
     private var loggedGateKind: String?
     private var loggedFolderUnavailable = false
+    private var loggedLibraryUnhealthy = false
     private var loggedMissingFfprobe = false
     /// True from a wake until `wakeSettleDelay` has passed: nothing restarts.
     private var wakeSettling = false
@@ -149,6 +170,8 @@ final class DownloadService {
     /// The kind of each video's last failure, so a change of cause starts its
     /// own attempt count instead of inheriting another cause's (LM-10).
     @ObservationIgnored private var lastFailureKind: [UUID: DownloadFailureKind] = [:]
+    /// Offline failures per video since a download last finished (CG-12).
+    @ObservationIgnored private var offlineHolds: [UUID: Int] = [:]
     /// Helpers the service itself spawns outside any item (adoption probes).
     @ObservationIgnored private let serviceProcesses = ProcessRegistry()
     /// Latched while the player is up: no service-level helper may launch
@@ -254,15 +277,18 @@ final class DownloadService {
     /// resurrects a row or recreates a folder.
     func cancelDownloads(forVideoIds ids: Set<UUID>) {
         guard let appState = appState else { return }
-        for id in ids { lastFailureKind[id] = nil }
+        for id in ids { lastFailureKind[id] = nil; offlineHolds[id] = nil }
+        var registries: [ProcessRegistry] = []
         for item in appState.downloadQueue where ids.contains(item.videoId) && item.isLive {
             if runningVideoIds.contains(item.videoId) {
                 item.requestStop(.delete)
-                item.processes.terminateAll()
+                registries.append(item.processes)
             } else {
                 item.state = .cancelled
             }
         }
+        // A channel delete stops many items: one process-table snapshot for all.
+        if !registries.isEmpty { ProcessRegistry.terminateAll(registries) }
     }
 
     /// Deprecated: use `suspendAll(reason:)`. Kept so existing call sites
@@ -280,11 +306,12 @@ final class DownloadService {
     func suspendAll(reason: String) {
         guard let appState = appState else { return }
         holdStarts = true
-        var killed = 0
+        var registries: [ProcessRegistry] = []
         for item in appState.downloadQueue where item.state == .active {
             item.requestStop(.suspend(reason: reason))
-            killed += item.processes.terminateAll()
+            registries.append(item.processes)
         }
+        let killed = ProcessRegistry.terminateAll(registries)
         AppLogger.info("suspendAll(\(reason)): signalled \(killed) process(es)")
     }
 
@@ -309,15 +336,13 @@ final class DownloadService {
         helperGuard.setBlocked(true)
         let live = appState.downloadQueue.filter { $0.isLive }
         for item in live { item.requestStop(.suspend(reason: "quit")) }
-        // SIGTERM everything first so all trees die in parallel...
-        for item in live { item.processes.terminateAll(grace: 0.5) }
-        serviceProcesses.terminateAll(grace: 0.5)
-        ProcessRegistry.maintenance.terminateAll(grace: 0.5)
-        // ...then wait for them (and SIGKILL stragglers, since the deferred
-        // escalation would never run in a dying process).
-        for item in live where !item.processes.isEmpty { item.processes.terminateAllAndWait(timeout: 1.5) }
-        if !serviceProcesses.isEmpty { serviceProcesses.terminateAllAndWait(timeout: 1.5) }
-        if !ProcessRegistry.maintenance.isEmpty { ProcessRegistry.maintenance.terminateAllAndWait(timeout: 1.5) }
+        // Every tree (the items', the adoption probes', the class-B helpers')
+        // from ONE process-table snapshot and one shared wait; stragglers are
+        // SIGKILLed here, since the deferred escalation would never run in a
+        // dying process.
+        let registries = live.map { $0.processes } + [serviceProcesses, ProcessRegistry.maintenance]
+        let killed = ProcessRegistry.terminateAllAndWait(registries, timeout: 1.5)
+        forgetDeadProcessRecords()
 
         for item in live {
             if let v = appState.videoById(item.videoId), v.downloadState == .downloading {
@@ -326,7 +351,17 @@ final class DownloadService {
             item.state = .waiting
             item.phase = .waiting
         }
-        AppLogger.info("suspendAllForQuit: stopped \(live.count) item(s)")
+        AppLogger.info("suspendAllForQuit: stopped \(live.count) item(s), signalled \(killed) process(es)")
+    }
+
+    /// Drops the `active-downloads.json` records of processes that are gone, so
+    /// the next launch's reaper has no stale entry to inspect (LC-10). A
+    /// process that somehow survived the SIGKILL keeps its record: that is
+    /// exactly what the reaper is for.
+    private func forgetDeadProcessRecords() {
+        for record in processStore.all() where !ShellRunner.isProcessAlive(record.pid) {
+            processStore.remove(pid: record.pid)
+        }
     }
 
     /// After the Mac woke from sleep: connections are dead, so stop the
@@ -446,6 +481,7 @@ final class DownloadService {
         }
         appState.downloadQueue.removeAll { $0.videoId == video.id }
         lastFailureKind[video.id] = nil
+        offlineHolds[video.id] = nil
 
         // Reset on the CURRENT stored copy (never the caller's snapshot) and
         // persist it ordered behind every earlier write.
@@ -689,6 +725,19 @@ final class DownloadService {
         if !pendingFinalizations.isEmpty { scheduleFinalizationRetry() }
 
         guard !holdStarts, !wakeSettling else { return }
+
+        // A library that has not loaded, or failed to load, cannot record a
+        // single result: starting a download now would write its outcome into
+        // nothing (LC-8). The launch sequence calls `resumePendingDownloads()`
+        // once the library has loaded.
+        guard appState.libraryIsHealthy else {
+            if !loggedLibraryUnhealthy {
+                AppLogger.error("Downloads held: the library has not loaded")
+                loggedLibraryUnhealthy = true
+            }
+            return
+        }
+        loggedLibraryUnhealthy = false
 
         // The gate is authoritative and fails closed. Items stay `.waiting`
         // and videos `.queued`; nothing is written.
@@ -981,17 +1030,28 @@ final class DownloadService {
         var breakerKind: DownloadFailureKind?
 
         if failure.kind == .environment && failure.systemic {
-            // The machine is at fault (disk full, volume gone, tool missing),
-            // not the video: it stays queued, the breaker holds the queue.
-            breaker.recordFailure(.environment, now: now)
-            item.state = .waiting
-            guard appState?.library.persistDownloadQueued(id: ctx.videoId, keepProgress: true) == true else {
-                item.state = .cancelled
-                return true
+            if failure.offline && offlineHoldExhausted(ctx.videoId) {
+                // Offline so often, with nothing finishing in between, that
+                // holding it silently would strand the video: from here on it
+                // fails VISIBLY as a connection failure (budgeted, parked
+                // after the usual attempts, "Try again" works), while the
+                // breaker still treats it as the machine's problem.
+                failure = DownloadAttemptFailure(kind: .transient, message: failure.message)
+                breakerKind = .environment
+            } else {
+                // The machine is at fault (disk full, volume gone, tool
+                // missing, no internet), not the video: it stays queued, the
+                // breaker holds the queue.
+                breaker.recordFailure(.environment, now: now)
+                item.state = .waiting
+                guard appState?.library.persistDownloadQueued(id: ctx.videoId, keepProgress: true) == true else {
+                    item.state = .cancelled
+                    return true
+                }
+                scheduleBreakerWake()
+                eventHandler?(.paused(ctx.videoId))
+                return false
             }
-            scheduleBreakerWake()
-            eventHandler?(.paused(ctx.videoId))
-            return false
         }
         if failure.kind == .environment {
             // Only THIS video's path is at fault (permission denied, I/O error
@@ -1071,6 +1131,14 @@ final class DownloadService {
         return appState.library.persistDownloadFailed(
             id: videoId, kind: kind.rawValue, message: message,
             attemptCount: attempts, lastAttemptAt: now, nextAttemptAt: next)
+    }
+
+    /// Counts one more offline failure for the video; true once it has used up
+    /// `maxOfflineHolds` (this one included is the first one past the budget).
+    private func offlineHoldExhausted(_ videoId: UUID) -> Bool {
+        let count = (offlineHolds[videoId] ?? 0) + 1
+        offlineHolds[videoId] = count
+        return count > maxOfflineHolds
     }
 
     private func parkCancelled(videoId: UUID) {
@@ -1315,6 +1383,7 @@ final class DownloadService {
         item.phase = .waiting
         lastFinishedAt = clock()
         lastFailureKind[ctx.videoId] = nil
+        offlineHolds.removeAll()   // the network works: nobody is "offline" any more
         breaker.recordSuccess()
         AppLogger.info("Download completed: \(item.videoTitle)")
         eventHandler?(.completed(ctx.videoId))
@@ -1393,6 +1462,7 @@ final class DownloadService {
             let kind = DownloadFailureClassifier.classify(
                 errorLines: lines, exitCode: exitCode, wasStalled: exitCode == ShellRunner.stalledExitCode)
             var failure = DownloadAttemptFailure(kind: kind, message: DownloadFailureClassifier.userMessage(for: kind, errorLines: lines))
+            failure.offline = kind == .environment && DownloadFailureClassifier.isOffline(errorLines: lines)
             // The volume may have been yanked a moment before the unmount
             // notification: a pause, not the video's failure (LC-6).
             let rootStillThere = await Self.directoryExists(ctx.rootFolder)
@@ -1454,7 +1524,10 @@ final class DownloadService {
         guard let item, item.runGeneration == generation,
               item.state == .active, item.stopRequest.isNone else { return }
         if update.merging, item.phase == .downloading || item.phase == .fetchingTitle { item.phase = .merging }
-        guard let p = update.progress else { return }
+        // A resumed attempt starts its tracker at 0 again (and a paused audio
+        // stream restarts at its own 0 %): the bar never moves backwards (SC-7).
+        // `item.progress` starts at the kept value of a paused download.
+        guard let p = update.progress, p > item.progress else { return }
         item.progress = p
         appState?.library.updateVideoDownloadFields(id: item.videoId) { v in
             if v.downloadState == .downloading { v.downloadProgress = p }

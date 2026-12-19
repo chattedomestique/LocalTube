@@ -23,6 +23,10 @@ enum BridgeMessageType: String, Decodable {
     case saveSettings
     case checkDependencies
     case syncChannel
+    /// Settings status card: "Check for new videos now". One sequential sweep
+    /// over every source channel (`AppState.autoSyncSourceChannels`), never
+    /// one listing per channel from JS.
+    case syncAllChannels
     case uploadChannelBanner
     // Profiles
     case setActiveProfile

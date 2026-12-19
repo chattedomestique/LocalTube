@@ -12,6 +12,10 @@ struct DependencyStatus: Sendable, Equatable {
     /// `MediaValidator.structuralVerdict`), logs a warning and still marks the
     /// video ready, as 1.0.37 did. It never blocks or fails a download.
     var ffprobe: Bool = false
+    /// `yt-dlp --version` ("2026.11.30"), nil when the tool is missing or did
+    /// not answer in time. Shown to the parent (Settings): an old downloader is
+    /// the usual reason YouTube downloads and checks start failing.
+    var ytDlpVersion: String?
 
     var allSatisfied: Bool { python3 && ytDlp && ffmpeg }
 
@@ -41,6 +45,79 @@ struct DependencyStatus: Sendable, Equatable {
         if !ytDlp { missing.append("yt-dlp") }
         if !ffmpeg { missing.append("ffmpeg") }
         return missing.isEmpty ? .ok : .missing(missing)
+    }
+}
+
+// MARK: - Tool health (CG-2)
+//
+// yt-dlp needs updating every few weeks. The parent sees the installed version
+// and, once it is old, a plain instruction. The parsing and the "did the tools
+// move?" decision are pure so they are unit-tested on Linux
+// (Scripts/linux-tests/UIToolHealthTests.swift).
+
+enum YtDlpVersion {
+    /// The version out of `yt-dlp --version` output: the first non-empty line,
+    /// which must start with the `YYYY.MM.DD` release date (nightly builds
+    /// append `.HHMMSS`). Anything else (a warning, an error text, an empty
+    /// answer) is nil, never shown to the parent as a version.
+    static func parse(_ output: String) -> String? {
+        let line = output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        guard let line, line.utf8.count <= 40, releaseDate(of: line) != nil else { return nil }
+        return line
+    }
+
+    /// The release date encoded in a version string, as year/month/day.
+    static func releaseDate(of version: String) -> (year: Int, month: Int, day: Int)? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count >= 2,
+              let y = Int(parts[0]), let m = Int(parts[1]),
+              let d = Int(parts[2].prefix(2)),
+              (2000...2100).contains(y), (1...12).contains(m), (1...31).contains(d) else { return nil }
+        return (y, m, d)
+    }
+
+    /// Whole days between the release date and `now` (UTC calendar days, so a
+    /// time zone cannot move it); nil for an unreadable version. Negative for
+    /// a version dated in the future (clock skew): callers treat it as fresh.
+    static func ageDays(version: String, now: Date) -> Int? {
+        guard let (y, m, d) = releaseDate(of: version) else { return nil }
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? .current
+        guard let released = utc.date(from: DateComponents(year: y, month: m, day: d)) else { return nil }
+        return utc.dateComponents([.day], from: released, to: now).day
+    }
+}
+
+/// Where the tools were found by a dependency check.
+struct DependencyToolPaths: Equatable, Sendable {
+    var ytDlp: String?
+    var ffmpeg: String?
+    var ffprobe: String?
+
+    /// `ShellRunner` caches resolved binary paths. A check that finds a tool
+    /// somewhere else (or finds, or loses, one) must make the next spawn look
+    /// again; an unchanged answer keeps the cache. The first check ever has
+    /// nothing to compare with and clears, which is harmless.
+    static func cacheIsStale(previous: DependencyToolPaths?, current: DependencyToolPaths) -> Bool {
+        previous != current
+    }
+}
+
+extension DependencyStatus {
+    /// The `dependencyStatus` object of the wire contract. Old keys unchanged;
+    /// `ytDlpVersion` is always present (null when unknown) so the WebUI's
+    /// merge never keeps a version after the tool is gone.
+    var bridgePayload: [String: Any] {
+        var payload: [String: Any] = ["ytDlp": ytDlp, "ffmpeg": ffmpeg]
+        if let version = ytDlpVersion {
+            payload["ytDlpVersion"] = version
+        } else {
+            payload["ytDlpVersion"] = NSNull()
+        }
+        return payload
     }
 }
 
@@ -105,6 +182,8 @@ final class DependencyService {
     var isInstalling = false
     var installLog: [String] = []
     var installError: String?
+    /// Paths the previous check found (see `DependencyToolPaths.cacheIsStale`).
+    @ObservationIgnored private var lastToolPaths: DependencyToolPaths?
 
     // MARK: - Check
 
@@ -120,10 +199,20 @@ final class DependencyService {
         async let ffPath = resolveTool("ffmpeg")
         async let fpPath = resolveTool("ffprobe")
         let (yt, ff, fp) = await (ytPath, ffPath, fpPath)
+        async let version = probeYtDlpVersion(path: yt)
         let py = await checkPython3(ytDlpPath: yt)
+        let ytVersion = await version
 
-        status = DependencyStatus(python3: py, ytDlp: yt != nil, ffmpeg: ff != nil, ffprobe: fp != nil)
-        AppLogger.info("DependencyService: python3=\(py) yt-dlp=\(yt != nil) ffmpeg=\(ff != nil) ffprobe=\(fp != nil)")
+        status = DependencyStatus(python3: py, ytDlp: yt != nil, ffmpeg: ff != nil, ffprobe: fp != nil,
+                                  ytDlpVersion: ytVersion)
+        // A tool that moved (brew upgrade, a new prefix) must not keep being
+        // launched from a cached old path.
+        let paths = DependencyToolPaths(ytDlp: yt, ffmpeg: ff, ffprobe: fp)
+        if DependencyToolPaths.cacheIsStale(previous: lastToolPaths, current: paths) {
+            ShellRunner.clearBinaryCache()
+        }
+        lastToolPaths = paths
+        AppLogger.info("DependencyService: python3=\(py) yt-dlp=\(yt != nil) (\(ytVersion ?? "version unknown")) ffmpeg=\(ff != nil) ffprobe=\(fp != nil)")
     }
 
     // MARK: - Install
@@ -191,6 +280,15 @@ final class DependencyService {
             }
             return false
         }
+    }
+
+    /// `yt-dlp --version`, background priority, 5 s. nil when yt-dlp is
+    /// missing, slow to start or answers with something that is not a version.
+    private func probeYtDlpVersion(path: String?) async -> String? {
+        guard let path else { return nil }
+        guard let output = try? await ShellRunner.run(path, args: ["--ignore-config", "--version"],
+                                                      timeout: 5, background: true) else { return nil }
+        return YtDlpVersion.parse(output)
     }
 
     /// Absolute path of a tool: the usual Homebrew locations first, then `which`.

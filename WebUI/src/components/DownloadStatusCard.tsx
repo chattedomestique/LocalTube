@@ -5,6 +5,8 @@ import {
   toneColor,
 } from '../lib/downloadStatus'
 import { useDownloadDescription } from '../lib/useDownloadDescription'
+import CheckForVideosRow from './CheckForVideosRow'
+import ToolAdviceBanner from './ToolAdviceBanner'
 
 /**
  * Live "what are downloads doing and why" card at the top of Settings →
@@ -14,7 +16,7 @@ import { useDownloadDescription } from '../lib/useDownloadDescription'
  */
 export default function DownloadStatusCard() {
   const { state, send } = useAppStore()
-  const { gate, counts, now, desc } = useDownloadDescription()
+  const { gate, counts, now, desc, advice } = useDownloadDescription()
 
   // Swift only remembers the last finish until it quits; fall back to the
   // newest finished video so a relaunch never claims nothing ever finished.
@@ -53,6 +55,8 @@ export default function DownloadStatusCard() {
         <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginTop: 6 }}>
           {lastLine}
         </div>
+        {desc.check && <CheckForVideosRow check={desc.check} />}
+        <ToolAdviceBanner advice={advice} />
       </div>
       {action && (
         <div style={{ flexShrink: 0, alignSelf: 'center' }}>

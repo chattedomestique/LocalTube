@@ -17,6 +17,8 @@ import Glibc
 //   UP-3 / UP-4 / GB-9                               leftovers swept, one directory listing per channel
 //   SC-9 / AC-1                                      helpers die with the player and never launch after a stop
 //   LC-6                                             a yanked volume is a pause, not a failure
+//   ENG1 pass 2: CG-12 (an offline night is a hold, no attempt spent), LC-8 (nothing starts before the
+//   library has loaded), LC-10 (quit: one snapshot, no stale process record)
 //
 // Pure pieces first, then REAL flows: a fake yt-dlp script (with extra modes), the real ffprobe /
 // ffmpeg when present, a real temp SQLite database behind a LibraryStore, an AppState with an
@@ -58,7 +60,8 @@ private func p1aFindTool(_ name: String) -> String? {
 }
 
 @MainActor
-private func p1aWait(_ timeout: TimeInterval = 8, _ cond: () -> Bool) async -> Bool {
+// Generous default: see dsfWait in DownloadServiceFlowTests (the Linux pipe-EOF race can add 10-15 s).
+private func p1aWait(_ timeout: TimeInterval = 30, _ cond: () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if cond() { return true }
@@ -68,7 +71,7 @@ private func p1aWait(_ timeout: TimeInterval = 8, _ cond: () -> Bool) async -> B
 }
 
 @MainActor
-private func p1aWaitCheck(_ message: @autoclosure () -> String = "", _ timeout: TimeInterval = 8,
+private func p1aWaitCheck(_ message: @autoclosure () -> String = "", _ timeout: TimeInterval = 30,
                           file: StaticString = #file, line: UInt = #line, _ cond: () -> Bool) async {
     let ok = await p1aWait(timeout, cond)
     check(ok, message(), file: file, line: line)
@@ -79,7 +82,7 @@ private func p1aSleep(_ seconds: TimeInterval) async {
 }
 
 /// Fake yt-dlp. Mode is read from `$CTL/mode` at each start:
-///   normal / fail_transient / fail_permanent / fail_tool / exit1_file / yank
+///   normal / fail_transient / fail_permanent / fail_tool / exit1_file / yank / offline
 /// A video whose output path contains `poisonvid01` always dies with a
 /// permission error (a root-owned leftover). A download counts to 60 % writing
 /// the percentage into `<out>.part`, then waits for `$CTL/finish`.
@@ -122,6 +125,10 @@ case "$mode" in
     echo "ERROR: Requested format is not available. Use --list-formats for a list of available formats" >&2
     sleep 0.4
     exit 1;;
+  offline)
+    echo "ERROR: [youtube] abcdefghijk: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution> (caused by URLError(gaierror(-3, 'Temporary failure in name resolution')))" >&2
+    sleep 0.4
+    exit 1;;
   yank)
     rm -rf "$LIB"
     echo "ERROR: unable to download video data: HTTP Error 503: Service Unavailable" >&2
@@ -134,6 +141,7 @@ echo $HELPER >> "$CTL/pids"
 pct=0
 [ -f "$out.part" ] && pct=$(cat "$out.part" 2>/dev/null)
 case "$pct" in ''|*[!0-9]*) pct=0;; esac
+[ -f "$CTL/lowresume" ] && pct=0    # a resumed stream that counts from its own zero again
 while [ "$pct" -lt 60 ]; do
   pct=$((pct+10))
   echo "$pct" > "$out.part"
@@ -857,7 +865,7 @@ func runP1aEngineFixTests() async {
         let dbPath = f.dir.appendingPathComponent("library.sqlite").path
         check(p1aRawExec(dbPath, "ALTER TABLE videos RENAME TO videos_hidden;"), "break the table")
         f.touch("finish")
-        await p1aWaitCheck("memory says ready, the write is pending (after the 1/2/4 s in-line retries)", 15) {
+        await p1aWaitCheck("memory says ready, the write is pending (after the 1/2/4 s in-line retries)", 60) {
             f.video(v.id)?.downloadState == .ready && f.service.pendingFinalizationCount == 1
         }
         checkEqual(f.errorEvents, 0, "a database error is never a download failure")
@@ -981,11 +989,11 @@ func runP1aEngineFixTests() async {
     // UP-4 / GB-9: a big backlog costs one listing per channel
     // ================================================================================
 
-    suite("P1a UP-4: adopting over a 400-video backlog and a 2,000-file folder is quick and adopts nothing wrongly")
+    suite("P1a UP-4: adopting over a 400-video backlog and a 5,000-file folder is quick and adopts nothing wrongly")
     do {
         let f = await P1aFlow(open: false, sampleMP4: sample)
         try? fm.createDirectory(atPath: f.videosDir, withIntermediateDirectories: true)
-        for i in 0..<2000 {
+        for i in 0..<5000 {
             fm.createFile(atPath: f.videosDir + String(format: "/other-title-%08X.mp4.part", 0xB0000000 + i), contents: Data([1]))
         }
         var videos: [Video] = []
@@ -995,7 +1003,7 @@ func runP1aEngineFixTests() async {
         let adopted = await f.service.adoptFinishedDownloads()
         let elapsed = Date().timeIntervalSince(t0)
         checkEqual(adopted, 0)
-        check(elapsed < 3.0, "400 x 2,000 took \(elapsed) s (one listing, not 400)")
+        check(elapsed < 1.5, "400 x 5,000 took \(elapsed) s (one listing, not 400)")
         check(f.pids.isEmpty, "no process spawned")
         await f.teardown()
     }
@@ -1021,6 +1029,151 @@ func runP1aEngineFixTests() async {
         checkEqual(second, 0, "second call finds nothing")
         checkEqual(f.appState.downloadQueue.filter { $0.isLive }.count, 3, "no duplicate queue entries")
         for v in failed { check(f.video(v.id)?.downloadState == .queued) }
+        await f.teardown()
+    }
+
+    // ================================================================================
+    // ENG1 pass 2: CG-12 offline, LC-8 library health, LC-10 quit
+    // ================================================================================
+
+    suite("ENG1 CG-12: an offline night holds the queue; nothing is failed, no attempt is spent; it resumes by itself")
+    do {
+        let f = await P1aFlow(open: true, sampleMP4: sample)
+        f.setMode("offline")
+        let a = f.addVideo(ytId: "offline0001", title: "Night one")
+        let b = f.addVideo(ytId: "offline0002", title: "Night one, second")
+        await f.service.enqueue(videos: [a, b], channel: f.channel)
+        await p1aWaitCheck("both attempts ended") {
+            f.starts.count == 2 && f.item(a.id)?.task == nil && f.item(b.id)?.task == nil && f.pausedEvents == 2
+        }
+        for v in [a, b] {
+            let seen = f.video(v.id)
+            check(seen?.downloadState == .queued, "\(v.title): queued, not error: \(String(describing: seen?.downloadState))")
+            check(seen?.downloadError == nil && seen?.downloadErrorKind == nil && seen?.nextAttemptAt == nil, "\(v.title): nothing recorded against it")
+            checkEqual(seen?.attemptCount ?? -1, 0, "\(v.title): no attempt spent")
+            check(f.item(v.id)?.state == .waiting, "\(v.title): still waiting its turn")
+        }
+        checkEqual(f.errorEvents, 0, "no failure badge for a night without internet")
+        check(f.service.breaker.isOpen(now: f.clock.now), "the breaker holds the queue (one probe at a time, later)")
+        await p1aSleep(0.5)
+        checkEqual(f.starts.count, 2, "no retry loop while the breaker is open")
+        let stored = await f.dbVideo(a.id)
+        check(stored?.downloadState == .queued && stored?.attemptCount == 0 && stored?.downloadErrorKind == nil, "database agrees")
+
+        // Wi-Fi is back; the breaker's first probe is due.
+        f.setMode("normal")
+        f.touch("finish")
+        f.clock.advance(16 * 60)
+        _ = await f.service.resumePendingDownloads()
+        await p1aWaitCheck("both download once the probe got through", 40) {
+            f.video(a.id)?.downloadState == .ready && f.video(b.id)?.downloadState == .ready
+        }
+        check(!f.service.breaker.isOpen(now: f.clock.now), "breaker closed again")
+        checkEqual(f.video(a.id)?.attemptCount ?? -1, 0)
+        checkEqual(f.errorEvents, 0)
+        await f.teardown()
+    }
+
+    suite("ENG1 CG-12: an offline hold is bounded: past the limit the video fails visibly, as a connection failure")
+    do {
+        let f = await P1aFlow(open: true, sampleMP4: sample)
+        f.service.maxOfflineHolds = 1                     // production: 6 (about one fully offline night)
+        f.setMode("offline")
+        let v = f.addVideo(ytId: "offlinebnd1", title: "A router that blocks YouTube at night")
+        await f.service.enqueue(video: v, channel: f.channel)
+        await p1aWaitCheck("held once") { f.starts.count == 1 && f.item(v.id)?.task == nil && f.pausedEvents == 1 }
+        check(f.video(v.id)?.downloadState == .queued && f.errorEvents == 0, "first offline failure: a silent hold")
+        checkEqual(f.video(v.id)?.attemptCount ?? -1, 0)
+
+        f.clock.advance(16 * 60)                          // the breaker's probe is due
+        _ = await f.service.resumePendingDownloads()
+        await p1aWaitCheck("the second offline failure is shown") { f.video(v.id)?.downloadState == .error && f.item(v.id)?.task == nil }
+        let seen = f.video(v.id)
+        checkEqual(seen?.downloadErrorKind ?? "", "transient", "worded and budgeted as a connection failure")
+        checkEqual(seen?.attemptCount ?? -1, 1)
+        checkEqual(seen?.downloadError ?? "", "No internet connection. Will retry later.")
+        check(seen?.nextAttemptAt != nil, "retried automatically, not parked")
+        checkEqual(f.errorEvents, 1, "the parent sees it")
+        check(f.service.breaker.isOpen(now: f.clock.now), "and the breaker still treats it as the machine's problem")
+
+        // The network is back: the automatic retry downloads it and clears the books.
+        f.setMode("normal")
+        f.touch("finish")
+        f.clock.advance(25 * 3600)
+        let n = await f.service.requeueEligible(now: f.clock.now)
+        checkEqual(n, 1)
+        await p1aWaitCheck("downloaded") { f.video(v.id)?.downloadState == .ready }
+        checkEqual(f.video(v.id)?.attemptCount ?? -1, 0)
+        await f.teardown()
+    }
+
+    suite("ENG1 LC-8: nothing starts while the library has not loaded; it starts once it has")
+    do {
+        let f = await P1aFlow(open: true, sampleMP4: sample)
+        let v = f.addVideo(title: "No library yet")
+        f.appState.library.loadError = "database is locked"
+        check(!f.appState.libraryIsHealthy)
+        await f.service.enqueue(video: v, channel: f.channel)
+        await p1aSleep(0.4)
+        check(f.starts.isEmpty && f.pids.isEmpty, "yt-dlp was not spawned")
+        check(f.item(v.id)?.state == .waiting && f.video(v.id)?.downloadState == .queued, "item waits, video queued")
+        checkEqual(f.errorEvents, 0)
+
+        f.appState.library.loadError = nil
+        check(f.appState.libraryIsHealthy)
+        _ = await f.service.resumePendingDownloads()
+        await p1aWaitCheck("starts once the library is healthy") { f.starts.count == 1 }
+        f.touch("finish")
+        await p1aWaitCheck("") { f.video(v.id)?.downloadState == .ready }
+        await f.teardown()
+    }
+
+    suite("ENG1 LC-10: quitting stops every tree and leaves no process record behind (synchronously)")
+    do {
+        let f = await P1aFlow(open: true, sampleMP4: sample)
+        let a = f.addVideo(ytId: "quitvideo01", title: "Quit one")
+        let b = f.addVideo(ytId: "quitvideo02", title: "Quit two")
+        await f.service.enqueue(videos: [a, b], channel: f.channel)
+        await p1aWaitCheck("both running and recorded") {
+            f.starts.count == 2 && (f.service.processStoreOverride?.all().count ?? 0) >= 2
+                && (f.video(a.id)?.downloadProgress ?? 0) >= 0.3 && (f.video(b.id)?.downloadProgress ?? 0) >= 0.3
+        }
+        f.service.suspendAllForQuit()
+        check(f.allDead, "every tree dead on return (no await since the call)")
+        check(f.service.processStoreOverride?.all().isEmpty == true,
+              "active-downloads.json holds no record of a dead process: \(String(describing: f.service.processStoreOverride?.all()))")
+        for v in [a, b] {
+            check(f.video(v.id)?.downloadState == .queued, "\(v.title) queued in memory")
+            check((f.video(v.id)?.downloadProgress ?? 0) >= 0.3, "progress kept in memory")
+        }
+        let stored = await f.dbVideo(a.id)
+        check(stored?.downloadState == .queued && (stored?.downloadProgress ?? 0) >= 0.3, "and written: \(stored?.downloadProgress ?? -1)")
+        await f.teardown()
+    }
+
+    suite("ENG1 SC-7: a resumed stream that restarts at a lower percent never moves the bar backwards")
+    do {
+        let f = await P1aFlow(open: true, sampleMP4: sample)
+        let v = f.addVideo(title: "Audio stream restarts")
+        await f.service.enqueue(video: v, channel: f.channel)
+        await p1aWaitCheck("running to 60 %") { f.starts.count == 1 && (f.video(v.id)?.downloadProgress ?? 0) >= 0.6 }
+        f.gate.playerDidAppear()
+        await p1aWaitCheck("paused") { f.item(v.id)?.state == .waiting && f.item(v.id)?.task == nil }
+        let kept = f.video(v.id)?.downloadProgress ?? 0
+        check(kept >= 0.6, "progress kept: \(kept)")
+        f.touch("lowresume")                              // the next run prints 10 %, 20 %, ... again
+        let eventsBefore = f.events.count
+        f.gate.playerDidDisappear()
+        f.clock.advance(130)
+        f.gate.reevaluate(reason: "test: grace over")
+        await p1aWaitCheck("resumed") { f.starts.count == 2 }
+        await p1aSleep(1.6)                                // several progress lines of the low-restarting stream
+        var lowest = 1.0
+        for case .progress(_, let p) in f.events[eventsBefore...] { lowest = min(lowest, p) }
+        check(lowest >= kept, "no progress event below the kept value: lowest \(lowest) < \(kept)")
+        check((f.video(v.id)?.downloadProgress ?? 0) >= kept, "stored progress never dipped: \(f.video(v.id)?.downloadProgress ?? -1)")
+        f.touch("finish")
+        await p1aWaitCheck("") { f.video(v.id)?.downloadState == .ready }
         await f.teardown()
     }
 }

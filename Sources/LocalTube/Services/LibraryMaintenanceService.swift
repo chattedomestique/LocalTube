@@ -26,8 +26,14 @@ struct LibraryScanResult: Sendable {
     /// Ready videos whose stored path was stale but whose file was found
     /// under the current root (folder moved) — paths rewritten.
     var healedPaths = 0
-    /// Ready videos whose file could not be found anywhere.
+    /// Ready videos whose file could not be found anywhere (a stub too small
+    /// to be media counts here too, see `damagedFiles`).
     var missingFiles = 0
+    /// Ready videos whose file exists but is smaller than anything that could
+    /// be media (a 0-byte leftover of a crash or a full disk). Counted in
+    /// `missingFiles` as well, so they re-download like a vanished file and
+    /// obey the same mass-missing hold (CG-6).
+    var damagedFiles = 0
     /// Missing videos put back into the download queue.
     var requeued = 0
     var thumbnailsQueuedForRegeneration = 0
@@ -53,6 +59,7 @@ struct LibraryScanResult: Sendable {
             "readyVideos": readyVideos,
             "healedPaths": healedPaths,
             "missingFiles": missingFiles,
+            "damagedFiles": damagedFiles,
             "requeued": requeued,
             "thumbnailsQueuedForRegeneration": thumbnailsQueuedForRegeneration,
             "orphanFiles": orphanFiles,
@@ -190,6 +197,9 @@ final class LibraryMaintenanceService {
     /// settings; tests point these at a temp database and a capture.
     var databaseProvider: () -> DatabaseService = { DatabaseService.shared }
     var settingsSaver: (AppSettings) -> Void = { SettingsService.save($0) }
+    /// Test seam for the thumbnail loop: (video path, thumbnail path). nil
+    /// means the real ffmpeg frame grab (`ThumbnailService.extract`).
+    var thumbnailExtractor: (@Sendable (String, String) async throws -> Void)?
 
     init(appState: AppState? = nil) {
         self.appState = appState
@@ -324,6 +334,7 @@ final class LibraryMaintenanceService {
 
         // ── Missing files ────────────────────────────────────────────────
         result.missingFiles = scan.missing.count
+        result.damagedFiles = scan.damaged.count
         if scan.missing.isEmpty {
             appState.missingRequeueHeld = false
         } else if !overrideMassMissingHold, Self.shouldHoldRequeue(missing: scan.missing.count, ready: scan.readyVideos) {
@@ -340,6 +351,7 @@ final class LibraryMaintenanceService {
             }
             let now = Date()
             var toEnqueue: [UUID: [Video]] = [:]
+            var stubsToRemove: [String] = []
             for videoId in scan.missing {
                 guard appState.videoById(videoId) != nil else { continue }
                 if requeueMissing {
@@ -348,22 +360,42 @@ final class LibraryMaintenanceService {
                     guard appState.library.persistDownloadQueued(id: videoId, keepProgress: false),
                           let v = appState.videoById(videoId) else { continue }
                     toEnqueue[v.channelId, default: []].append(v)
+                    if let stub = scan.damaged[videoId] { stubsToRemove.append(stub) }
                 } else {
                     // Parked (no automatic retry): the admin decides.
                     appState.library.persistDownloadFailed(
                         id: videoId,
                         kind: DownloadFailureKind.environment.rawValue,
-                        message: "Video file is missing from the library folder.",
+                        message: scan.damaged[videoId] != nil
+                            ? "Video file in the library folder is damaged."
+                            : "Video file is missing from the library folder.",
                         attemptCount: 0, lastAttemptAt: now, nextAttemptAt: nil
                     )
                 }
+            }
+            // A stub left at the old path would make the re-download think the
+            // file is already there; it cannot be media, so it goes (only a
+            // regular file strictly inside a library root, like every delete).
+            if !stubsToRemove.isEmpty {
+                let roots = [root] + knownRoots
+                let stubs = stubsToRemove
+                let removed = await Task.detached(priority: .utility) { () -> Int in
+                    var n = 0
+                    for path in stubs where LibraryPaths.isSafeToDelete(path: path, roots: roots) {
+                        // Still a stub right now (never remove a file that grew since the scan).
+                        guard let size = LibraryPaths.fileSize(atPath: path), Self.isTooSmallToBeMedia(bytes: size) else { continue }
+                        if (try? FileManager.default.removeItem(atPath: path)) != nil { n += 1 }
+                    }
+                    return n
+                }.value
+                if removed > 0 { AppLogger.info("Verify: removed \(removed) damaged stub file(s) before re-downloading") }
             }
             for (channelId, vids) in toEnqueue {
                 guard let channel = appState.channelById(channelId) else { continue }
                 await appState.downloadService.enqueue(videos: vids, channel: channel)
                 result.requeued += vids.count
             }
-            AppLogger.info("Verify: \(scan.missing.count) video file(s) missing, \(result.requeued) re-queued")
+            AppLogger.info("Verify: \(scan.missing.count) video file(s) missing (\(scan.damaged.count) damaged), \(result.requeued) re-queued")
         }
 
         // ── Thumbnails ───────────────────────────────────────────────────
@@ -429,7 +461,26 @@ final class LibraryMaintenanceService {
                 try? FileManager.default.createDirectory(atPath: thumbsDir, withIntermediateDirectories: true)
                 let dest = ThumbnailService.thumbnailPath(for: v, channel: channel, rootFolder: root)
                 do {
-                    try await ThumbnailService.extract(videoPath: v.localFilePath, outputPath: dest)
+                    if let extractor = self.thumbnailExtractor {
+                        try await extractor(v.localFilePath, dest)
+                    } else {
+                        try await ThumbnailService.extract(videoPath: v.localFilePath, outputPath: dest)
+                    }
+                } catch ShellError.cancelled {
+                    // ffmpeg was stopped on purpose (the player opened and the
+                    // gate stopped class B work, or this pass was replaced):
+                    // not a bad thumbnail. This item and the rest wait for the
+                    // next window (`resumeDeferredWork`, or the next verify).
+                    if !Task.isCancelled {
+                        self.deferredThumbnailIds = Array(work[index...])
+                        self.deferredThumbnailRoot = root
+                        AppLogger.info("Thumbnail regeneration interrupted: \(work.count - index) left for later")
+                    }
+                    return
+                } catch is CancellationError {
+                    // This pass was replaced by a newer one (fresh scan): the
+                    // newer pass owns whatever is still missing.
+                    return
                 } catch {
                     AppLogger.error("Thumbnail regeneration failed for \(v.title): \(error.localizedDescription)")
                     continue
@@ -467,6 +518,8 @@ final class LibraryMaintenanceService {
         var healed: [HealedVideo] = []
         var healedBanners: [HealedBanner] = []
         var missing: [UUID] = []
+        /// Subset of `missing` whose file exists but is a stub: id -> path.
+        var damaged: [UUID: String] = [:]
         var needsThumbnail: [UUID] = []
         var orphanFiles = 0
         var orphanBytes: Int64 = 0
@@ -549,6 +602,22 @@ final class LibraryMaintenanceService {
                 }
                 referenced.insert(LibraryPaths.normalize(videoPath))
 
+                // A file that exists but is smaller than anything that could be
+                // media was "ready" only because 1.0.37 checked nothing but
+                // existence. Treat it as missing so the normal re-queue (and
+                // its mass-missing hold) repairs it. Regular files only: a
+                // symlink's lstat size is the length of its target path (CG-6).
+                if let attrs = try? fm.attributesOfItem(atPath: videoPath),
+                   (attrs[.type] as? FileAttributeType) == .typeRegular,
+                   let size = (attrs[.size] as? NSNumber)?.int64Value,
+                   Self.isTooSmallToBeMedia(bytes: size) {
+                    outcome.missing.append(video.id)
+                    outcome.damaged[video.id] = videoPath
+                    // Its thumbnail is still the video's, not a stray.
+                    if let thumb = resolve(video.thumbnailPath) { referenced.insert(LibraryPaths.normalize(thumb)) }
+                    continue
+                }
+
                 var thumbPath = resolve(video.thumbnailPath) ?? ""
                 if thumbPath.isEmpty, let channel {
                     // Standard location for this video's thumbnail.
@@ -622,6 +691,17 @@ final class LibraryMaintenanceService {
         }
 
         return outcome
+    }
+
+    // MARK: - Integrity floor (pure)
+
+    /// True for a file too small to be media at all: below
+    /// `MediaValidator.absoluteMinimumBytes` (the same floor the download
+    /// engine rejects with). Deliberately NOT the 64 KB plausibility size:
+    /// short clips are legitimately small (LM-7), and a verify pass that
+    /// re-downloaded them would flag the fresh copy again every time.
+    nonisolated static func isTooSmallToBeMedia(bytes: Int64) -> Bool {
+        bytes < MediaValidator.absoluteMinimumBytes
     }
 
     // MARK: - File-name rules (pure)
@@ -896,6 +976,10 @@ final class LibraryMaintenanceService {
         appState.refreshLibraryFolderAvailability()
 
         // Reload paths from the database so memory matches what was rewritten.
+        // Writes still queued (a video put back to `queued` by the suspend
+        // above, a resume position) are committed first: a reload that ran
+        // before them would overwrite the in-memory rows with older ones (LC-10).
+        await appState.library.flushPersistence()
         await appState.library.reloadFromDatabase()
 
         // Adopt / post-move: heal any path the prefix rewrite didn't cover

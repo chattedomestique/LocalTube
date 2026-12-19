@@ -11,7 +11,7 @@ private let p4AllMessageTypeNames: [String] = [
     "getState", "playVideo", "stopPlayer", "openFolderPicker", "validatePIN", "setPIN",
     "requestEditorMode", "exitEditorMode", "addChannel", "deleteChannel", "updateChannel",
     "addVideoURLs", "deleteVideo", "retryDownload", "saveSettings", "checkDependencies",
-    "syncChannel", "uploadChannelBanner", "setActiveProfile", "addProfile", "updateProfile",
+    "syncChannel", "syncAllChannels", "uploadChannelBanner", "setActiveProfile", "addProfile", "updateProfile",
     "deleteProfile", "setProfileChannels", "dismissPINEntry", "toggleFavorite",
     "requestEditMode", "endEditMode", "toggleChannelHidden", "createPlaylist", "renamePlaylist",
     "deletePlaylist", "setActivePlaylist", "addToPlaylist", "removeFromPlaylist",
@@ -33,7 +33,7 @@ func runP4BridgeFixTests() {
 
     suite("P4 BA-3: the denial reply table covers every message type")
     checkEqual(types.count, p4AllMessageTypeNames.count, "every name is a BridgeMessageType")
-    checkEqual(Set(types.map(\.rawValue)).count, 44, "all 44 message types are listed")
+    checkEqual(Set(types.map(\.rawValue)).count, 45, "all 45 message types are listed")
     // The two replies a WebUI flow actually waits on.
     checkEqual(BridgeAuthorization.denialReply(for: .relocateLibrary), .relocationRefused)
     checkEqual(BridgeAuthorization.denialReply(for: .chooseLibraryFolder), .folderPickCancelled)

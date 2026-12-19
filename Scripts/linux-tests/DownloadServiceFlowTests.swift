@@ -48,7 +48,10 @@ private func dsfFindTool(_ name: String) -> String? {
 }
 
 @MainActor
-private func dsfWait(_ timeout: TimeInterval = 8, _ cond: () -> Bool) async -> Bool {
+// The default is generous on purpose: on Linux a helper that exits at once (ffprobe, ffmpeg) can lose the
+// pipe-EOF race in ShellRunner and only report at its 10-15 s safety net (see watchForMissedCompletion), so a
+// loaded runner needs far more than a few seconds for "eventually" conditions. Kill-speed checks pass 0.5.
+private func dsfWait(_ timeout: TimeInterval = 30, _ cond: () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if cond() { return true }
@@ -59,7 +62,7 @@ private func dsfWait(_ timeout: TimeInterval = 8, _ cond: () -> Bool) async -> B
 
 /// Polls `cond`, then records one check (an autoclosure cannot contain `await`).
 @MainActor
-private func waitCheck(_ message: @autoclosure () -> String = "", _ timeout: TimeInterval = 8, file: StaticString = #file, line: UInt = #line,
+private func waitCheck(_ message: @autoclosure () -> String = "", _ timeout: TimeInterval = 30, file: StaticString = #file, line: UInt = #line,
                        _ cond: () -> Bool) async {
     let ok = await dsfWait(timeout, cond)
     check(ok, message(), file: file, line: line)
@@ -763,7 +766,7 @@ func runDownloadServiceFlowTests() async {
         checkEqual(f.service.activeCount, 2)
         checkEqual(f.service.pendingCount, 3)
         f.touch("finish")
-        await waitCheck("all three finish", 10) { videos.allSatisfy { f.video($0.id)?.downloadState == .ready } }
+        await waitCheck("all three finish", 40) { videos.allSatisfy { f.video($0.id)?.downloadState == .ready } }
         checkEqual(f.starts.count, 3)
         // The video flips to .ready a moment before its queue item is retired.
         await waitCheck("queue drains after the last finalize") { f.service.pendingCount == 0 }
@@ -917,6 +920,103 @@ func runDownloadServiceFlowTests() async {
         check(f.anyAlive && f.item(v.id)?.state == .active && f.item(v.id)?.stopRequest.isNone == true)
         f.touch("finish")
         await waitCheck("") { f.item(v.id)?.state == .completed }
+        await f.teardown()
+    }
+
+    // ===== CG-7: the non-watching holds, against a RUNNING download =====
+    // (The low-disk latch and the floor mid-download are P1aEngineFixTests' LC-1 suites.)
+
+    suite("CG-7b: the library volume goes away mid-download: tree dead, queued, .part kept, no error; back: same path")
+    if dsfRun("cg7b") {
+        let f = await DSFlow(open: true, sampleMP4: sample)
+        let v = f.addVideo(title: "Cable pulled")
+        await f.service.enqueue(video: v, channel: f.channel)
+        await waitCheck("download is running") { f.starts.count == 1 && (f.video(v.id)?.downloadProgress ?? 0) >= 0.3 }
+        let path = f.starts.first ?? ""
+
+        f.gate.setLibraryAvailable(false)
+        if case .pausedLibraryUnavailable = f.gate.evaluateNow() {} else { check(false, "gate: \(f.gate.evaluateNow())") }
+        await waitCheck("whole tree dead within 500 ms", 0.5) { f.allDead }
+        await waitCheck("item waiting, slot released") { f.item(v.id)?.state == .waiting && f.item(v.id)?.task == nil }
+        let held = f.video(v.id)
+        check(held?.downloadState == .queued, "video queued, not error: \(String(describing: held?.downloadState))")
+        check((held?.downloadProgress ?? 0) >= 0.3 && held?.downloadError == nil, "progress kept, no error text")
+        check(FileManager.default.fileExists(atPath: path + ".part"), ".part kept")
+        checkEqual(f.errorEvents, 0, "NO error event")
+        check(f.pausedEvents >= 1, ".paused emitted")
+        check(!f.service.breaker.isOpen(now: f.clock.now), "a hold is not a failure: the breaker stays closed")
+        await dsfSleep(0.3)
+        checkEqual(f.starts.count, 1, "nothing restarts while the volume is away")
+
+        f.gate.setLibraryAvailable(true)
+        await waitCheck("resumes by itself") { f.starts.count == 2 }
+        checkEqual(f.starts.last ?? "", path, "on the SAME path")
+        f.touch("finish")
+        await waitCheck("completes") { f.item(v.id)?.state == .completed }
+        check(f.video(v.id)?.downloadState == .ready && !FileManager.default.fileExists(atPath: path + ".part"))
+        checkEqual(f.errorEvents, 0)
+        checkEqual(f.completedEvents, 1)
+        await f.teardown()
+    }
+
+    suite("CG-7c: a required tool goes missing mid-download: same hold, same resume")
+    if dsfRun("cg7c") {
+        let f = await DSFlow(open: true, sampleMP4: sample)
+        let v = f.addVideo(title: "Tool vanished")
+        await f.service.enqueue(video: v, channel: f.channel)
+        await waitCheck("download is running") { f.starts.count == 1 && (f.video(v.id)?.downloadProgress ?? 0) >= 0.3 }
+        let path = f.starts.first ?? ""
+
+        f.gate.setDependencies(.missing(["yt-dlp"]))
+        if case .pausedDependencies = f.gate.evaluateNow() {} else { check(false, "gate: \(f.gate.evaluateNow())") }
+        await waitCheck("whole tree dead within 500 ms", 0.5) { f.allDead }
+        await waitCheck("item waiting, slot released") { f.item(v.id)?.state == .waiting && f.item(v.id)?.task == nil }
+        check(f.video(v.id)?.downloadState == .queued && f.video(v.id)?.downloadError == nil, "queued, no error")
+        check((f.video(v.id)?.downloadProgress ?? 0) >= 0.3, "progress kept")
+        check(FileManager.default.fileExists(atPath: path + ".part"), ".part kept")
+        checkEqual(f.errorEvents, 0)
+        check(f.pausedEvents >= 1)
+        // New work does not slip through the hold either.
+        let w = f.addVideo(ytId: "second0001a", title: "Queued during the hold")
+        await f.service.enqueue(video: w, channel: f.channel)
+        await dsfSleep(0.3)
+        checkEqual(f.starts.count, 1, "nothing starts while a tool is missing")
+        check(f.item(w.id)?.state == .waiting && f.video(w.id)?.downloadState == .queued)
+
+        f.gate.setDependencies(.ok)
+        await waitCheck("both resume by themselves", 5) { f.starts.count == 3 }
+        check(f.starts.contains(path), "the interrupted download continues on its own path")
+        f.touch("finish")
+        await waitCheck("both complete", 40) { f.video(v.id)?.downloadState == .ready && f.video(w.id)?.downloadState == .ready }
+        checkEqual(f.errorEvents, 0)
+        await f.teardown()
+    }
+
+    suite("CG-7d: two active downloads: the synchronous player-appeared kill is fast and takes both trees")
+    if dsfRun("cg7d") {
+        let f = await DSFlow(open: true, sampleMP4: sample)
+        let a = f.addVideo(ytId: "twoactive01", title: "First")
+        let b = f.addVideo(ytId: "twoactive02", title: "Second")
+        await f.service.enqueue(videos: [a, b], channel: f.channel)
+        await waitCheck("both running") {
+            f.starts.count == 2 && (f.video(a.id)?.downloadProgress ?? 0) >= 0.2 && (f.video(b.id)?.downloadProgress ?? 0) >= 0.2
+        }
+        check(f.pids.count >= 6, "two trees (script + bash + sleep each): \(f.pids)")
+        checkEqual(f.service.activeCount, 2)
+
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        f.gate.playerDidAppear()       // everything below is synchronous
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
+        check(ms < 150, "playerDidAppear() returned in \(Int(ms)) ms (budget 150 ms)")
+        await waitCheck("both trees dead within 500 ms", 0.5) { f.allDead }
+        await waitCheck("both items back to waiting") {
+            f.item(a.id)?.state == .waiting && f.item(b.id)?.state == .waiting && f.item(a.id)?.task == nil && f.item(b.id)?.task == nil
+        }
+        check(f.video(a.id)?.downloadState == .queued && f.video(b.id)?.downloadState == .queued)
+        checkEqual(f.errorEvents, 0)
+        checkEqual(f.pausedEvents, 2, "one .paused each")
+        await dsfSleep(0.3)
+        checkEqual(f.starts.count, 2, "nothing restarts while the player is open")
         await f.teardown()
     }
 }

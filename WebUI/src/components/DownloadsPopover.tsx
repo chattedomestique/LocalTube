@@ -10,6 +10,8 @@ import {
 import { useDownloadDescription } from '../lib/useDownloadDescription'
 import { Thumb } from './VideoCard'
 import { StatusGlyph } from './DownloadBadge'
+import CheckForVideosRow from './CheckForVideosRow'
+import ToolAdviceBanner from './ToolAdviceBanner'
 
 const MAX_UP_NEXT_ROWS = 50
 
@@ -40,7 +42,7 @@ export default function DownloadsPopover({
 }) {
   const { state, send } = useAppStore()
   const { videos, channels } = state
-  const { gate, now, playing, desc } = useDownloadDescription()
+  const { gate, now, playing, desc, advice } = useDownloadDescription()
   const panelRef = useRef<HTMLDivElement>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
 
@@ -126,6 +128,8 @@ export default function DownloadsPopover({
         <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--text-primary)' }}>Downloads</div>
         <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginTop: 6 }}>{desc.title}</div>
         <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 2, lineHeight: 1.45 }}>{desc.body}</div>
+        {desc.check && <CheckForVideosRow check={desc.check} compact />}
+        <ToolAdviceBanner advice={advice} />
       </div>
 
       {isEmpty && (

@@ -712,6 +712,9 @@ final class AppState {
             library.addVideos(plan.newVideos)
             if let fresh = channelById(channel.id) {
                 await downloadService.enqueue(videos: plan.newVideos, channel: fresh)
+                // A channel's first listing is its whole catalogue and queues
+                // behind what is already waiting; later uploads go first (SY-1).
+                if !isFirstSync { promoteNewUploads(Set(plan.newVideos.map { $0.id })) }
             }
         }
 
@@ -749,6 +752,16 @@ final class AppState {
                 }
             }
         }
+    }
+
+    /// Moves the waiting queue items of `videoIds` ahead of the older waiting
+    /// backlog (see `AutoCheckPolicy.promotingNewUploads`). Items that already
+    /// run are not touched; nothing is assigned when the order does not change.
+    func promoteNewUploads(_ videoIds: Set<UUID>) {
+        let reordered = AutoCheckPolicy.promotingNewUploads(
+            downloadQueue, isWaiting: { $0.state == .waiting }, isNew: { videoIds.contains($0.videoId) })
+        guard zip(reordered, downloadQueue).contains(where: { $0 !== $1 }) else { return }
+        downloadQueue = reordered
     }
 
     /// One yt-dlp listing (or the test seam's answer).

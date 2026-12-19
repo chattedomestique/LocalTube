@@ -14,7 +14,7 @@ func runBridgeAuthorizationTests() {
                        .recheckLibraryFolder]
     let setupOnly: [T] = [.setPIN, .openFolderPicker]
     let admin: [T] = [.addChannel, .deleteChannel, .updateChannel, .addVideoURLs, .deleteVideo, .retryDownload, .saveSettings,
-                      .checkDependencies, .syncChannel, .uploadChannelBanner, .addProfile, .updateProfile, .deleteProfile,
+                      .checkDependencies, .syncChannel, .syncAllChannels, .uploadChannelBanner, .addProfile, .updateProfile, .deleteProfile,
                       .setProfileChannels, .toggleChannelHidden, .chooseLibraryFolder, .relocateLibrary, .verifyLibrary,
                       .revealLibraryFolder, .retryFailedDownloads, .checkForUpdates,
                       .createPlaylist, .renamePlaylist, .deletePlaylist, .setActivePlaylist, .addToPlaylist,
@@ -22,11 +22,11 @@ func runBridgeAuthorizationTests() {
 
     suite("BridgeAuthorization: table is complete and disjoint")
     let listed = anyone + setupOnly + admin
-    checkEqual(listed.count, 13 + 2 + 29)
+    checkEqual(listed.count, 13 + 2 + 30)
     checkEqual(Set(listed.map(\.rawValue)).count, listed.count, "no message listed twice")
-    // The enum has 44 cases today; if a case is added this list is stale and
+    // The enum has 45 cases today; if a case is added this list is stale and
     // the switch in BridgeAuthorization already fails to compile.
-    checkEqual(listed.count, 44, "all BridgeMessageType cases are covered by the table")
+    checkEqual(listed.count, 45, "all BridgeMessageType cases are covered by the table")
     for t in anyone { checkEqual(BridgeAuthorization.access(for: t), .anyone, t.rawValue) }
     for t in setupOnly { checkEqual(BridgeAuthorization.access(for: t), .setupOnly, t.rawValue) }
     for t in admin { checkEqual(BridgeAuthorization.access(for: t), .admin, t.rawValue) }

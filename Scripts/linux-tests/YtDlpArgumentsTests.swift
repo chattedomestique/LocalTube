@@ -88,7 +88,19 @@ func runYtDlpArgumentsTests() {
         check((a.firstIndex(of: "--playlist-end") ?? 99) < a.count - 2, "limit goes before --")
     } else { check(false, "listChannel handle builds") }
     checkEqual((try? YtDlpArguments.channelURL(channelRef: "bare")) ?? "", "https://www.youtube.com/@bare/videos")
-    checkEqual((try? YtDlpArguments.channelURL(channelRef: "HCabcdef")) ?? "", "https://www.youtube.com/channel/HCabcdef/videos")
+    // RB-8: only a well-formed 24-character id goes to /channel/; anything else that merely starts with UC/HC is a handle.
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "HCabcdef")) ?? "", "https://www.youtube.com/@HCabcdef/videos",
+               "a short HC token is a handle, not a channel id")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "UCLAathletics")) ?? "", "https://www.youtube.com/@UCLAathletics/videos",
+               "a handle typed without its @ is not routed to /channel/")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "@UCLAathletics")) ?? "", "https://www.youtube.com/@UCLAathletics/videos")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: ucId)) ?? "", "https://www.youtube.com/channel/\(ucId)/videos", "a real UC id")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "HCuAXFkgsw1L7xaCfnd5JJOw")) ?? "",
+               "https://www.youtube.com/channel/HCuAXFkgsw1L7xaCfnd5JJOw/videos", "a real HC id")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "UCuAXFkgsw1L7xaCfnd5JJO.")) ?? "",
+               "https://www.youtube.com/@UCuAXFkgsw1L7xaCfnd5JJO./videos", "24 characters but not id characters")
+    checkEqual((try? YtDlpArguments.channelURL(channelRef: "UCuAXFkgsw1L7xaCfnd5JJOwX")) ?? "",
+               "https://www.youtube.com/@UCuAXFkgsw1L7xaCfnd5JJOwX/videos", "25 characters is not an id")
     for bad in ["--exec", "UCx/../playlist?list=1", "", "a b c", "@ab", "https://evil.example/x", "-x-y-z"] {
         do { _ = try YtDlpArguments.listChannel(channelRef: bad); check(false, "accepted \(bad.debugDescription)") }
         catch { checkEqual(error as? YtDlpArgumentError, .invalidChannelRef) }

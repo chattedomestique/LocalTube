@@ -36,11 +36,14 @@ enum YtDlpArguments {
     }
 
     /// The channel "videos" page for a validated reference:
-    ///   UCxxxxxx -> /channel/UCxxxxxx/videos, @handle -> /@handle/videos,
-    ///   bare name -> /@name/videos (same mapping the sync service always used).
+    ///   a real channel id (`UC`/`HC` + 22 characters) -> /channel/<id>/videos,
+    ///   @handle -> /@handle/videos, bare name -> /@name/videos.
+    /// Only a well-formed id is routed to /channel/: a handle that merely
+    /// starts with "UC" or "HC" (UCLAathletics) has no such page and would
+    /// fail to sync for ever (RB-8).
     static func channelURL(channelRef: String) throws -> String {
         guard String.isValidYouTubeChannelRef(channelRef) else { throw YtDlpArgumentError.invalidChannelRef }
-        if channelRef.hasPrefix("UC") || channelRef.hasPrefix("HC") {
+        if String.isYouTubeChannelId(channelRef) {
             return "https://www.youtube.com/channel/\(channelRef)/videos"
         } else if channelRef.hasPrefix("@") {
             return "https://www.youtube.com/\(channelRef)/videos"

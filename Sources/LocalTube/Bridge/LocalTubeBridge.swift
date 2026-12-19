@@ -28,12 +28,6 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
     /// in a cancelled modal expires (`BridgeAuthorization.isPickFresh`).
     private var pickedFolderAt: TimeInterval?
 
-    /// The same definition the dispatcher uses: the PIN-gated editor session
-    /// or the inline edit layer.
-    private func isAdminSession(_ appState: AppState) -> Bool {
-        appState.appMode == .editor || appState.isEditing
-    }
-
     private func recordPickedFolder(_ path: String) {
         pickedFolder.record(path)
         pickedFolderAt = ProcessInfo.processInfo.systemUptime
@@ -96,7 +90,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             AppLogger.error("Bridge: \(typeStr) ignored — app state is gone")
             return
         }
-        let isAdmin = isAdminSession(appState)
+        let isAdmin = appState.isAdminSession
         guard BridgeAuthorization.isAllowed(
             messageType,
             isAdmin: isAdmin,
@@ -127,6 +121,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         case .saveSettings:      handleSaveSettings(payloadDict)
         case .checkDependencies: handleCheckDependencies()
         case .syncChannel:         handleSyncChannel(payloadDict)
+        case .syncAllChannels:     handleSyncAllChannels()
         case .uploadChannelBanner: handleUploadChannelBanner(payloadDict)
         case .setActiveProfile:    handleSetActiveProfile(payloadDict)
         case .addProfile:          handleAddProfile(payloadDict)
@@ -239,7 +234,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         // screen) just the safe recoveries run (BA-2).
         guard BridgeAuthorization.isRelocationModeAllowed(
             mode,
-            isAdmin: isAdminSession(appState),
+            isAdmin: appState.isAdminSession,
             libraryHasVideos: !appState.library.allVideos.isEmpty
         ) else {
             AppLogger.error("Bridge: relocateLibrary refused — \(mode.rawValue) needs an admin session")
@@ -319,8 +314,14 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
                 // finished downloads), then resume what is still queued. The
                 // gate decides whether anything may actually start.
                 appState.downloadService.classifyLegacyFailures()
-                let result = await appState.maintenance.verify(requeueMissing: true)
-                self.emitter.emitLibraryScanCompleted(result: result)
+                if appState.downloadGate.isWatching {
+                    // Verify stats every file on the disk a video is playing
+                    // from: it runs when watching ends (RA-5).
+                    appState.deferVerifyUntilIdle()
+                } else {
+                    let result = await appState.maintenance.verify(requeueMissing: true)
+                    self.emitter.emitLibraryScanCompleted(result: result)
+                }
                 await appState.downloadService.resumePendingDownloads()
                 self.emitter.emitStateUpdate(appState)
                 // This press noticed the reconnect before the shell's poll did,
@@ -493,6 +494,9 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
     private func handleDismissPINEntry() {
         guard let appState else { return }
         appState.showPINEntry = false
+        // A cancelled "Edit" prompt must not turn the next PIN entry into the
+        // edit layer.
+        appState.pendingPinAction = .admin
         emitter.emitStateUpdate(appState)
     }
 
@@ -520,7 +524,7 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         if video.isPlayable, !FileManager.default.fileExists(atPath: video.localFilePath) {
             AppLogger.error("playVideo: file missing for \(video.title) at \(video.localFilePath)")
             let libraryReachable = appState.refreshLibraryFolderAvailability()
-            let toast = BridgeCopy.missingFileToast(title: video.title, isAdmin: isAdminSession(appState))
+            let isAdmin = appState.isAdminSession
             guard libraryReachable else {
                 emitter.emitStateUpdate(appState)
                 emitter.emitToast(BridgeCopy.videoUnavailableForViewer, kind: "info")
@@ -528,9 +532,14 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             }
             Task { [weak self] in
                 guard let self, let appState = self.appState else { return }
-                if let updated = await appState.markVideoMissing(video) {
+                // nil = the app declined to re-queue it (library not fully
+                // loaded, folder gone, or a mass-missing hold): the parent's
+                // toast must not claim it was.
+                let updated = await appState.markVideoMissing(video)
+                if let updated {
                     self.emitter.emitVideosUpserted(channelId: updated.channelId, videos: [updated])
                 }
+                let toast = BridgeCopy.missingFileToast(title: video.title, isAdmin: isAdmin, requeued: updated != nil)
                 self.emitter.emitToast(toast.message, kind: toast.kind)
             }
             return
@@ -835,8 +844,14 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         guard let appState,
               let channelIdStr = payload["channelId"] as? String,
               let channelId    = UUID(uuidString: channelIdStr),
-              let channel      = appState.channelById(channelId),
               let urls         = payload["urls"] as? [String] else { return }
+        // The channel may have been deleted (here or in another window) while
+        // the parent was pasting: say so instead of dropping the paste.
+        guard let channel = appState.channelById(channelId) else {
+            AppLogger.info("addVideoURLs: channel \(channelIdStr) no longer exists")
+            emitter.emitToast("That channel no longer exists, so the videos were not added.", kind: "warning")
+            return
+        }
 
         // M11 fix: Cap the number of URLs per request to prevent abuse, and
         // bound each URL (SEC-15). Anything that is not a plausible, clean URL
@@ -847,9 +862,13 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         // this request (duplicates inside one paste are added once).
         var knownIds = Set(appState.videosForChannel(channelId).map { $0.youtubeVideoId })
         var nextSortOrder = (appState.videosForChannel(channelId).map { $0.sortOrder }.max() ?? -1) + 1
+        var rejectedByLimits = 0
         for raw in cappedURLs {
-            guard let url = BridgeInputLimits.acceptableVideoURL(raw),
-                  let videoId = url.youtubeVideoId,
+            guard let url = BridgeInputLimits.acceptableVideoURL(raw) else {
+                rejectedByLimits += 1
+                continue
+            }
+            guard let videoId = url.youtubeVideoId,
                   !videoId.isEmpty, knownIds.insert(videoId).inserted else { continue }
             addedVideos.append(Video(
                 channelId: channelId,
@@ -859,6 +878,9 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
                 sortOrder: nextSortOrder
             ))
             nextSortOrder += 1
+        }
+        if rejectedByLimits > 0 || urls.count > cappedURLs.count {
+            AppLogger.info("addVideoURLs: \(rejectedByLimits) of \(cappedURLs.count) pasted URL(s) rejected as unusable text (too long or control characters), \(urls.count - cappedURLs.count) over the per-request cap of \(BridgeInputLimits.maxURLsPerRequest)")
         }
         guard !addedVideos.isEmpty else { return }
 
@@ -964,6 +986,37 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
             guard let self, let appState = self.appState else { return }
             await appState.syncChannel(channel)
             self.emitter.emitStateUpdate(appState)
+        }
+    }
+
+    /// Settings status card: "Check for new videos now". ONE sequential sweep
+    /// over every source channel (`autoSyncSourceChannels` already checks one
+    /// channel at a time and postpones itself while a video is watched), never
+    /// one listing per channel from JS. Like every class-B manual action it is
+    /// refused while the player is up.
+    private func handleSyncAllChannels() {
+        guard let appState else { return }
+        guard !appState.downloadGate.isPlayerVisible else {
+            AppLogger.info("syncAllChannels: skipped — the player is open")
+            emitter.emitToast("Checking for new videos will work once the video is closed.", kind: "info")
+            return
+        }
+        // Inside the 2-minute grace after a video closed the sweep is
+        // postponed (and replayed by `resumeDeferredWork`): say so.
+        let postponed = appState.downloadGate.isWatching
+        if postponed { emitter.emitToast(BridgeCopy.manualCheckPostponed, kind: "info") }
+        let startedAt = appState.downloadGate.now
+        let videosBefore = appState.library.allVideos.count
+        Task { [weak self] in
+            guard let self, let appState = self.appState else { return }
+            await appState.autoSyncSourceChannels(reason: "manual")
+            self.emitter.emitStateUpdate(appState)
+            // Postponed, interrupted by a video, or another sweep still
+            // running: no verdict yet.
+            guard !postponed, !appState.downloadGate.isWatching, appState.syncingChannelIds.isEmpty else { return }
+            let found = max(0, appState.library.allVideos.count - videosBefore)
+            let toast = BridgeCopy.manualCheckToast(channels: appState.channels, startedAt: startedAt, newVideos: found)
+            self.emitter.emitToast(toast.message, kind: toast.kind)
         }
     }
 

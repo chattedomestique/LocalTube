@@ -7,6 +7,23 @@ import Foundation
 enum TestStats {
     nonisolated(unsafe) static var checks = 0
     nonisolated(unsafe) static var failures = 0
+    /// Real-process scenarios that did not run (no ffmpeg / ffprobe / bash).
+    nonisolated(unsafe) static var skips = 0
+
+    /// CI sets LT_REQUIRE_REAL_PROCESS=1: a skipped real-process scenario then
+    /// fails the run, so a container that lost ffmpeg cannot pass vacuously
+    /// (CG-9). A normal local run is unaffected.
+    static var requireRealProcess: Bool {
+        ProcessInfo.processInfo.environment["LT_REQUIRE_REAL_PROCESS"] == "1"
+    }
+}
+
+/// A scenario that needs a real tool is not run. Prints the one line
+/// `Scripts/typecheck-core.sh` also scans the output for (`  skipped: ...`,
+/// which catches tests that still print it themselves) and counts it.
+func skipScenario(_ reason: String) {
+    TestStats.skips += 1
+    print("  skipped: \(reason)")
 }
 
 func check(_ condition: @autoclosure () -> Bool,

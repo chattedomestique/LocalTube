@@ -42,6 +42,21 @@ enum AutoCheckPolicy {
         return incrementalListLimit
     }
 
+    /// Queue order after a sync found new uploads of a channel that was
+    /// already synced: the new items take the first `waiting` slots, the older
+    /// waiting backlog keeps its order behind them, and anything that is not
+    /// waiting (running, finished) stays exactly where it is. A parent who sees
+    /// "3 new videos" expects them tonight, not after a year of back catalogue
+    /// (SY-1).
+    static func promotingNewUploads<T>(_ items: [T], isWaiting: (T) -> Bool, isNew: (T) -> Bool) -> [T] {
+        let slots = items.indices.filter { isWaiting(items[$0]) }
+        let waiting = slots.map { items[$0] }
+        let ordered = waiting.filter(isNew) + waiting.filter { !isNew($0) }
+        var out = items
+        for (slot, item) in zip(slots, ordered) { out[slot] = item }
+        return out
+    }
+
     /// `lastSyncedAt` of every source channel (nil = never synced). No source
     /// channels means nothing to check.
     static func isStale(lastSyncedAt: [Date?], now: Date) -> Bool {

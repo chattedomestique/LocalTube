@@ -434,10 +434,10 @@ func runLibraryMaintenanceSafetyTests() async {
             let stored = (try? await db.fetchVideos(forChannelId: ch.id))?.first { $0.id == id }
             checkEqual(stored?.downloadState, .ready, "persisted")
         } else {
-            print("  skipped: could not generate a sample mp4 with ffmpeg")
+            skipScenario("could not generate a sample mp4 with ffmpeg")
         }
     } else {
-        print("  skipped: needs ffmpeg and ffprobe")
+        skipScenario("needs ffmpeg and ffprobe")
     }
 
     suite("verify: thumbnails regenerate only while nobody is watching; the rest waits for resumeDeferredWork")

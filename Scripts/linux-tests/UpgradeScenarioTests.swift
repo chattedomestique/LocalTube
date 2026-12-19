@@ -156,7 +156,7 @@ exit 0
 // @MainActor: the polled closures read the main-actor library, and a poll from the
 // global executor raced the engine's own writes (a rare dictionary-iteration crash).
 @MainActor
-private func upgWait(_ timeout: TimeInterval = 10, _ cond: () -> Bool) async -> Bool {
+private func upgWait(_ timeout: TimeInterval = 30, _ cond: () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if cond() { return true }

@@ -101,9 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController.loadWebUI()
 
         // Async init, in THIS order:
-        //   dependencies → tool paths → orphan reaper → library folder →
-        //   library → gate.start → library services (legacy failures, verify,
-        //   resume, auto-sync).
+        //   dependencies → tool paths → orphan reaper → legacy orphan sweep →
+        //   library folder → library → gate.start → library services (legacy
+        //   failures, verify, resume, auto-sync).
         // The reaper must finish before anything can spawn, and
         // `resumePendingDownloads` only runs after both the gate is configured
         // (bootstrap) and the library is loaded.
@@ -131,6 +131,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let reaped = await Task.detached(priority: .userInitiated) { ProcessReaper.reapOrphans() }.value
             if !reaped.isEmpty {
                 AppLogger.info("Launch: reaped \(reaped.count) orphaned download process(es)")
+            }
+
+            // Second net (UP-7): a yt-dlp / ffmpeg merge that an older build
+            // left running under launchd has no record, but it is still
+            // writing a file inside our library, so it is found by what it is
+            // doing. Roots are read here (main actor); the `ps` and the kill
+            // run off it. Still before the library loads and downloads resume.
+            let sweepRoots = LibraryPaths.legacySweepRoots(
+                current: appState.settings.downloadFolderPath,
+                known: appState.settings.knownLibraryRoots)
+            let swept = await Task.detached(priority: .userInitiated) {
+                ProcessReaper.sweepLegacyOrphans(libraryRoots: sweepRoots)
+            }.value
+            if !swept.isEmpty {
+                AppLogger.info("Launch: stopped \(swept.count) leftover download process(es) from an earlier run")
             }
 
             // Feeds the gate's library input.
@@ -455,10 +470,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if appState.appMode != .editor {
             appState.requestAdminFromShell()
             wc.bridge.emitter.emitStateUpdate(appState)
-            // Still not in Admin: the PIN prompt is up; the parent opens
-            // Settings again once inside.
-            guard appState.appMode == .editor else { return }
         }
+        // Defence in depth (WU-9): only the Admin shell ever navigates to
+        // Settings. Still not in Admin means the PIN prompt is up; the parent
+        // opens Settings again once inside.
+        guard appState.appMode == .editor else { return }
         wc.bridge.emitter.emit("navigateTo", payload: ["screen": "settings"])
     }
 

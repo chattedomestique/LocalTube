@@ -7,7 +7,7 @@
 // kinds are open | outsideWindow | watching | libraryUnavailable |
 // dependencies | lowDisk.
 
-import type { DownloadGateInfo, DownloadGateKind, Video } from '../types'
+import type { Channel, DownloadGateInfo, DownloadGateKind, Video } from '../types'
 
 // ─── Shared shapes ─────────────────────────────────────────────────────────
 export type StatusTone = 'accent' | 'success' | 'neutral' | 'blue' | 'amber' | 'destructive'
@@ -38,6 +38,9 @@ export interface GateContext {
   /** True while a video is playing. Explicit `false` (nothing playing) turns
    *  the "watching" wording into the 2-minute release grace wording. */
   playing?: boolean
+  /** How the last checks for new videos went (`summarizeChecks`). Absent =
+   *  say nothing about checking. */
+  check?: CheckSummary
 }
 
 export interface GateDescription {
@@ -49,6 +52,9 @@ export interface GateDescription {
   /** Second, red pill ("2 failed"); null when nothing failed. */
   failedLabel: string | null
   action?: GateAction
+  /** The "last checked for new videos" part (CG-1); null/absent when there is
+   *  no YouTube channel to check or the caller gave no `ctx.check`. */
+  check?: CheckView | null
 }
 
 // ─── Small formatting helpers ──────────────────────────────────────────────
@@ -236,6 +242,8 @@ function failedLabelFor(failed: number): string | null {
   return failed > 0 ? `${failed} failed` : null
 }
 
+const ALL_CAUGHT_UP = 'All caught up'
+
 function describeOpen(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
   const closes = parseIso(gate.closesAt)
   const failedLabel = failedLabelFor(ctx.failed)
@@ -276,7 +284,7 @@ function describeOpen(gate: DownloadGateInfo, ctx: GateContext): GateDescription
   }
   return {
     tone: 'success',
-    title: 'All caught up',
+    title: ALL_CAUGHT_UP,
     body: 'Nothing is waiting. LocalTube checks your channels for new videos when it opens and when each download window starts.',
     chip: null,
     failedLabel,
@@ -394,6 +402,9 @@ function describeLibrary(gate: DownloadGateInfo, ctx: GateContext): GateDescript
   }
 }
 
+/** Nothing in the live app can install the tools; the parent has to. */
+export const INSTALL_TOOLS_HINT = 'Install them in Terminal with: brew install yt-dlp ffmpeg'
+
 function describeDependencies(gate: DownloadGateInfo, ctx: GateContext): GateDescription {
   const names = gate.missing && gate.missing.length > 0 ? gate.missing : []
   const what = names.length > 0 ? joinNames(names) : 'its download tools'
@@ -401,7 +412,7 @@ function describeDependencies(gate: DownloadGateInfo, ctx: GateContext): GateDes
   return {
     tone: 'amber',
     title: 'Download tools needed',
-    body: `LocalTube needs ${what} to download videos, and can't find ${them}.`,
+    body: `LocalTube needs ${what} to download videos, and can't find ${them}. ${INSTALL_TOOLS_HINT}`,
     chip: { text: 'Download tools missing', icon: 'warning' },
     failedLabel: failedLabelFor(ctx.failed),
     action: { label: 'Check Again', kind: 'checkDependencies' },
@@ -427,6 +438,39 @@ function describeLowDisk(gate: DownloadGateInfo, ctx: GateContext): GateDescript
  * dependencies > disk > window), so this is a straight mapping.
  */
 export function describeGate(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
+  const base = describeKind(gate, ctx, now)
+  if (!ctx.check) return base
+  return withCheck(base, describeChecks(ctx.check, gate.scheduleEnabled, now, ctx.hour12))
+}
+
+/** Folds the "checking for new videos" facts into the download description.
+ *  A green "All caught up" never survives a failing or overdue check: it
+ *  becomes the amber problem. Any other headline stays (downloads are the
+ *  news) and the problem is shown next to it. */
+function withCheck(base: GateDescription, check: CheckView | null): GateDescription {
+  if (!check) return { ...base, check: null }
+  const problem = check.problem
+  if (!problem) return { ...base, check }
+  if (base.title === ALL_CAUGHT_UP) {
+    return {
+      ...base,
+      tone: 'amber',
+      title: problem.title,
+      body: problem.body,
+      chip: { text: problem.chip, icon: 'warning' },
+      check: { ...check, problem: null },
+    }
+  }
+  const idle = base.chip === null
+  return {
+    ...base,
+    tone: idle && (base.tone === 'neutral' || base.tone === 'success') ? 'amber' : base.tone,
+    chip: base.chip ?? { text: problem.chip, icon: 'warning' },
+    check,
+  }
+}
+
+function describeKind(gate: DownloadGateInfo, ctx: GateContext, now: Date): GateDescription {
   const kind: DownloadGateKind = gate.kind
   switch (kind) {
     case 'open':
@@ -467,6 +511,150 @@ export function describeUnknownGate(ctx: GateContext): GateDescription {
       : 'Videos you add will download automatically.',
     chip: ctx.pending > 0 ? { text: `${ctx.pending} waiting`, icon: 'dots' } : null,
     failedLabel: failedLabelFor(ctx.failed),
+  }
+}
+
+// ─── Checking for new videos (CG-1) ────────────────────────────────────────
+/** No successful check for this long (with the schedule on) is called out. The
+ *  automatic check runs about daily, so a day and a half means it did not run. */
+export const STALE_CHECK_MS = 36 * 3_600_000
+
+/** What the source channels' own bookkeeping says about checking. */
+export interface CheckSummary {
+  /** Channels that mirror a YouTube channel and can be checked. */
+  sourceCount: number
+  /** Newest successful check over those channels; null = none ever. */
+  lastCheckedAt: Date | null
+  /** Channels whose latest check failed. */
+  failedCount: number
+  firstError: string | null
+  /** Oldest creation time among them: the reference for "never checked". */
+  oldestChannelAt: Date | null
+}
+
+type CheckChannel = Pick<Channel, 'type' | 'youtubeChannelId' | 'lastSyncedAt' | 'lastSyncError' | 'createdAt'>
+
+export function summarizeChecks(channels: readonly CheckChannel[]): CheckSummary {
+  let sourceCount = 0
+  let last = 0
+  let failedCount = 0
+  let firstError: string | null = null
+  let oldest = 0
+  for (const c of channels) {
+    if (c.type !== 'source' || !c.youtubeChannelId) continue
+    sourceCount++
+    const synced = c.lastSyncedAt ? Date.parse(c.lastSyncedAt) : NaN
+    if (Number.isFinite(synced) && synced > last) last = synced
+    if (c.lastSyncError) {
+      failedCount++
+      if (firstError === null) firstError = c.lastSyncError
+    }
+    const created = c.createdAt ? Date.parse(c.createdAt) : NaN
+    if (Number.isFinite(created) && created > 0 && (oldest === 0 || created < oldest)) oldest = created
+  }
+  return {
+    sourceCount,
+    lastCheckedAt: last > 0 ? new Date(last) : null,
+    failedCount,
+    firstError,
+    oldestChannelAt: oldest > 0 ? new Date(oldest) : null,
+  }
+}
+
+/** A sync error as a parent can read it. Swift stores yt-dlp's own text
+ *  ("Process exited 1: ERROR: [youtube:tab] ..."), which is not for people. */
+export function plainSyncError(raw: string | null | undefined): string {
+  const text = (raw ?? '').trim()
+  if (!text) return 'Something went wrong while checking.'
+  const t = text.toLowerCase()
+  const has = (...words: string[]) => words.some(w => t.includes(w))
+  if (has('binary not found', 'not executable', 'failed to launch')) {
+    return "yt-dlp couldn't be started. Check Settings > Dependencies."
+  }
+  if (has('javascript runtime')) return 'yt-dlp needs a JavaScript runtime.'
+  if (/\b429\b/.test(t) || has('too many requests')) return 'YouTube is limiting requests right now.'
+  if (has('sign in to confirm', 'unable to extract', 'requested format is not available')) {
+    return "yt-dlp couldn't read YouTube. It is probably out of date."
+  }
+  if (has('does not exist', 'http error 404', 'private', 'terminated', 'is not available')) {
+    return "YouTube says this channel isn't available."
+  }
+  if (has('nodename nor servname', 'name resolution', 'network is unreachable', 'no route to host',
+    'getaddrinfo', 'errno 8', 'errno -3', 'connection refused', 'connection reset', 'offline',
+    'urlopen error', 'unable to download webpage')) {
+    return "LocalTube couldn't reach YouTube. Check the internet connection."
+  }
+  if (has('timed out', 'produced no output')) return 'The check took too long. The connection may be slow.'
+  // Unknown: the first sentence of the tool's own words, without the plumbing.
+  const first = (text.split('\n').find(l => l.trim()) ?? text)
+    .replace(/^process exited -?\d+:\s*/i, '')
+    .replace(/^(error|warning):\s*/i, '')
+    .replace(/^\[[^\]]+\]\s*[^:]*:\s*/, '')
+    .trim()
+  const clipped = first.length > 140 ? `${first.slice(0, 137)}...` : first
+  return clipped || 'Something went wrong while checking.'
+}
+
+export interface CheckProblem {
+  title: string
+  body: string
+  /** Short text for the top-bar chip. */
+  chip: string
+}
+
+export interface CheckView {
+  /** "Last checked for new videos: today at 11:02 PM" or "...: Not yet". */
+  lastLine: string
+  problem: CheckProblem | null
+  /** "Check for new videos now", or "Check again" when something is wrong. */
+  buttonLabel: string
+}
+
+/** What is wrong with checking, if anything. Failing checks come first (they
+ *  say why); otherwise, with the schedule on, an overdue check. */
+export function checkProblem(
+  check: CheckSummary,
+  scheduleEnabled: boolean,
+  now: Date,
+  hour12?: boolean,
+): CheckProblem | null {
+  if (check.sourceCount === 0) return null
+  if (check.failedCount > 0) {
+    const n = check.failedCount
+    return {
+      title: `Couldn't check ${n} ${plural(n, 'channel', 'channels')} for new videos`,
+      body: `${plainSyncError(check.firstError)} LocalTube will try again on its own.`,
+      chip: "Couldn't check for new videos",
+    }
+  }
+  if (scheduleEnabled) {
+    const since = check.lastCheckedAt ?? check.oldestChannelAt
+    if (since && now.getTime() - since.getTime() > STALE_CHECK_MS) {
+      return {
+        title: check.lastCheckedAt
+          ? `No check has run since ${formatDayTime(check.lastCheckedAt, now, hour12)}`
+          : 'No check has run yet',
+        body: 'LocalTube checks for new videos when it opens and when each download window starts. It may have been closed, or the Mac asleep, during the window.',
+        chip: 'No recent check',
+      }
+    }
+  }
+  return null
+}
+
+export function describeChecks(
+  check: CheckSummary,
+  scheduleEnabled: boolean,
+  now: Date,
+  hour12?: boolean,
+): CheckView | null {
+  if (check.sourceCount === 0) return null
+  const when = check.lastCheckedAt ? formatDayTime(check.lastCheckedAt, now, hour12) : 'Not yet'
+  const problem = checkProblem(check, scheduleEnabled, now, hour12)
+  return {
+    lastLine: `Last checked for new videos: ${when}`,
+    problem,
+    buttonLabel: problem ? 'Check again' : 'Check for new videos now',
   }
 }
 

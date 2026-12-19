@@ -86,6 +86,25 @@ enum LibraryPaths {
         return out
     }
 
+    /// The folders a leftover download process of ours could be writing into,
+    /// for `ProcessReaper.sweepLegacyOrphans` (UP-7): the current library root
+    /// and every root the library has lived in. Each appears as stored AND
+    /// normalized (an older build's command line carries the stored spelling),
+    /// absolute, without trailing slashes or duplicates; "" and "/" are dropped
+    /// because they would match every path.
+    static func legacySweepRoots(current: String?, known: [String]) -> [String] {
+        var out: [String] = []
+        for raw in (current.map { [$0] } ?? []) + known {
+            for candidate in [raw, normalize(raw)] {
+                var trimmed = candidate
+                while trimmed.count > 1, trimmed.hasSuffix("/") { trimmed.removeLast() }
+                guard trimmed.count > 1, trimmed.hasPrefix("/"), !out.contains(trimmed) else { continue }
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
     /// A filesystem-safe single path component. Rejects anything that
     /// could climb out of its parent directory.
     static func isSafeComponent(_ name: String) -> Bool {

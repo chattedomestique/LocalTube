@@ -4,7 +4,13 @@ import Foundation
 //
 // Maps the Settings "Download Quality" picker to a yt-dlp format selector.
 // H.264 (avc1) + AAC (m4a) is preferred everywhere because AVPlayer decodes
-// it in hardware on every supported Mac; AV1/VP9 can stall on first frame.
+// it in hardware on every supported Mac; AV1/VP9 can stall on first frame and
+// Opus in an mp4 can play silent. So: the first branches ask for exactly that,
+// the middle branches keep AV1/VP9 out while ANY other codec exists (and fall
+// back to H.264 even above the height cap before they would pick AV1/VP9), and
+// the last two branches are unconstrained, so a download can never fail purely
+// for format reasons. The validator does not judge codecs (a false reject
+// loses a video); the selector is the whole policy (CG-5).
 enum DownloadQuality: String, CaseIterable, Codable, Sendable {
     case best
     case p1080 = "1080p"
@@ -13,15 +19,14 @@ enum DownloadQuality: String, CaseIterable, Codable, Sendable {
     case p360  = "360p"
     case audio
 
-    /// The `-f` selector passed to yt-dlp.
+    /// The `-f` selector passed to yt-dlp. "Best" is capped at 1080p too: a
+    /// family TV gains nothing from 4K and AV1/VP9 are what lags.
     var ytDlpFormat: String {
         switch self {
-        case .best:
-            return "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-        case .p1080: return Self.capped(1080)
-        case .p720:  return Self.capped(720)
-        case .p480:  return Self.capped(480)
-        case .p360:  return Self.capped(360)
+        case .best, .p1080: return Self.preferH264(maxHeight: 1080)
+        case .p720:  return Self.preferH264(maxHeight: 720)
+        case .p480:  return Self.preferH264(maxHeight: 480)
+        case .p360:  return Self.preferH264(maxHeight: 360)
         case .audio:
             // Audio-only is still muxed into an .mp4 container (AAC in mp4)
             // so the player + thumbnail pipeline stay unchanged.
@@ -29,8 +34,33 @@ enum DownloadQuality: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    private static func capped(_ height: Int) -> String {
-        "bestvideo[vcodec^=avc1][height<=\(height)]+bestaudio[ext=m4a]/bestvideo[height<=\(height)][ext=mp4]+bestaudio[ext=m4a]/best[height<=\(height)][ext=mp4]/best[height<=\(height)]/best"
+    /// yt-dlp matches `vcodec` by substring: AV1 is "av01.…", VP9 is "vp09.…"
+    /// (or the older "vp9"), so both spellings are excluded.
+    private static let notAV1OrVP9 = "[vcodec!*=av01][vcodec!*=vp09][vcodec!*=vp9]"
+    private static let aac = "[acodec^=mp4a]"
+
+    /// Branches, best first (each is tried only when the ones before it find
+    /// no format):
+    ///  1. H.264 up to the cap, with AAC audio, then with any audio
+    ///  2. anything but AV1/VP9 up to the cap (video + AAC, then muxed)
+    ///  3. H.264 above the cap (AAC first) rather than AV1/VP9
+    ///  4. AV1/VP9 within the cap, muxed within the cap
+    ///  5. ANYTHING: the never-fail tail
+    private static func preferH264(maxHeight h: Int) -> String {
+        let cap = "[height<=\(h)]"
+        return [
+            "bestvideo[vcodec^=avc1]\(cap)+bestaudio\(aac)",
+            "bestvideo[vcodec^=avc1]\(cap)+bestaudio",
+            "bestvideo\(notAV1OrVP9)\(cap)+bestaudio\(aac)",
+            "best\(notAV1OrVP9)\(cap)",
+            "bestvideo[vcodec^=avc1]+bestaudio\(aac)",
+            "bestvideo[vcodec^=avc1]+bestaudio",
+            "bestvideo\(cap)+bestaudio\(aac)",
+            "bestvideo\(cap)+bestaudio",
+            "best\(cap)",
+            "bestvideo+bestaudio",
+            "best",
+        ].joined(separator: "/")
     }
 }
 

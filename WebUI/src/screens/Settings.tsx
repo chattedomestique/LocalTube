@@ -6,7 +6,10 @@ import { formatBytes } from '../utils'
 import DownloadStatusCard from '../components/DownloadStatusCard'
 import { reconcileDraft } from '../lib/settingsDraft'
 import { useSettledFor } from '../lib/useSettledFor'
+import { useNow } from '../lib/useNow'
+import { ytDlpHealth } from '../lib/toolHealth'
 import {
+  INSTALL_TOOLS_HINT,
   MINUTES_PER_DAY,
   formatClock,
   validateWindow,
@@ -138,6 +141,9 @@ export default function Settings() {
   // Raw text of the free-space field while it is being typed; null = show
   // the committed number.
   const [diskDraft, setDiskDraft] = useState<string | null>(null)
+  // yt-dlp's age is worded against "now"; one shared minute ticker.
+  const now = useNow()
+  const ytHealth = ytDlpHealth(dependencyStatus.ytDlpVersion, now)
 
   // Swift re-sends the whole state on every channel sync, banner fetch and
   // window open, and each snapshot carries a new `settings` object. Only a
@@ -537,7 +543,19 @@ export default function Settings() {
           <div style={PANEL_STYLE}>
             <SettingRow
               label="yt-dlp"
-              description="YouTube download engine"
+              description={
+                <>
+                  YouTube download engine
+                  {dependencyStatus.ytDlp && ytHealth.version && (
+                    <span style={{ display: 'block', marginTop: 2 }}>Version {ytHealth.version}</span>
+                  )}
+                  {dependencyStatus.ytDlp && ytHealth.warning && (
+                    <span style={{ display: 'block', marginTop: 4, color: toneColor('amber') }}>
+                      {ytHealth.warning}. In Terminal run: <code style={{ fontFamily: 'ui-monospace, monospace' }}>brew upgrade yt-dlp</code>
+                    </span>
+                  )}
+                </>
+              }
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <DepStatus ok={dependencyStatus.ytDlp} />
@@ -556,6 +574,12 @@ export default function Settings() {
             </SettingRow>
 
             <Divider />
+
+            {(!dependencyStatus.ytDlp || !dependencyStatus.ffmpeg) && (
+              <div style={{ padding: '12px 20px 0', fontSize: 13, color: toneColor('amber'), lineHeight: 1.45 }}>
+                {INSTALL_TOOLS_HINT}
+              </div>
+            )}
 
             <div style={{ padding: '12px 20px' }}>
               <button

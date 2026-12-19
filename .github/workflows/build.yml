@@ -42,6 +42,12 @@ jobs:
       - name: Type-check + build
         run: npm run build
 
+      # Plain `node --test` over the pure helpers (download status wording,
+      # settings draft, store reducer, ...). No extra dependency; Node 22
+      # strips the TypeScript types itself.
+      - name: Unit tests
+        run: npm test
+
       # The Vite output is committed under Sources/LocalTube/Resources/WebUI
       # because the Swift bundle embeds it. Flag a stale commit without
       # failing the job — chunk hashes can legitimately differ between
@@ -66,6 +72,11 @@ jobs:
     runs-on: ubuntu-latest
     container: swift:6.0-noble
     timeout-minutes: 30
+    env:
+      # A real-process scenario that cannot run (ffmpeg / ffprobe / bash gone
+      # from the image) fails the job instead of being skipped silently: the
+      # download-flow, upgrade and validator proofs must really execute.
+      LT_REQUIRE_REAL_PROCESS: "1"
     steps:
       - uses: actions/checkout@v4
 

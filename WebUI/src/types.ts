@@ -195,6 +195,9 @@ export interface AppState {
   dependencyStatus: {
     ytDlp: boolean
     ffmpeg: boolean
+    /** `yt-dlp --version` ("2026.11.30"); null/absent when unknown or not
+        installed. Older Swift builds do not send it. */
+    ytDlpVersion?: string | null
   }
   activeDownload?: {
     videoId: string
@@ -304,6 +307,9 @@ export type BridgeMessage =
   | { type: 'saveSettings';     payload: AppSettings }
   | { type: 'checkDependencies' }
   | { type: 'syncChannel';         payload: { channelId: string } }
+  /** Admin only. One sequential check of every source channel (Swift runs
+      them one at a time); never loop `syncChannel` from JS. */
+  | { type: 'syncAllChannels' }
   | { type: 'uploadChannelBanner'; payload: { channelId: string } }
   | { type: 'setActiveProfile';    payload: { profileId: string | null } }
   | { type: 'addProfile';          payload: { name: string; emoji?: string; icon?: string; color?: string; channelIds?: string[] } }

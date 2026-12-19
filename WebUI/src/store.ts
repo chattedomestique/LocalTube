@@ -150,6 +150,13 @@ export function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
       // Optional keys that Swift omits when nil must clear, not linger.
       if (!('activeDownload' in event.payload)) updated.activeDownload = undefined
       if (!('libraryLoadError' in event.payload)) updated.libraryLoadError = undefined
+      // A snapshot never carries `nowPlayingVideoId` (Swift reports playback
+      // through `nowPlayingChanged` only, and holds snapshots while a video
+      // plays), so a snapshot that reaches the page means nothing is playing.
+      // Without this a lost `nowPlayingChanged(nil)` would leave the page in
+      // Playback Mode. `?? undefined` also turns a stray JSON null into "not
+      // playing": usePlaybackMode reads `null !== undefined` as "playing".
+      updated.nowPlayingVideoId = event.payload.nowPlayingVideoId ?? undefined
       return updated
     }
     case 'downloadProgress': {
@@ -453,6 +460,18 @@ export function applyBridgeEvent(app: AppState, event: BridgeEvent): AppState {
 
 let nextToastId = 1
 
+/** The relocation sheet belongs to the parent. When the session is no longer an
+ *  admin one and the library is reachable (the parent pressed Exit Admin or
+ *  Done Editing while it was open), drop it: a child must never be left with a
+ *  "Move the library" sheet on screen. With the library unreachable the sheet
+ *  stays (the modal itself then offers a non-admin only the safe option). */
+export function libraryUIForApp(app: AppState, ui: LibraryUIState): LibraryUIState {
+  if (!ui.pendingFolderAnalysis) return ui
+  const admin = app.appMode === 'editor' || app.isEditing
+  if (admin || !app.libraryFolderAvailable) return ui
+  return { ...ui, pendingFolderAnalysis: null }
+}
+
 function applyLibraryUI(ui: LibraryUIState, event: BridgeEvent): LibraryUIState {
   switch (event.type) {
     case 'libraryFolderPicked':
@@ -485,10 +504,11 @@ function reducer(state: FullState, action: Action): FullState {
         }
         toasts = [...toasts, toast].slice(-4)
       }
+      const app = applyBridgeEvent(state.app, event)
       return {
         ...state,
-        app: applyBridgeEvent(state.app, event),
-        libraryUI: applyLibraryUI(state.libraryUI, event),
+        app,
+        libraryUI: libraryUIForApp(app, applyLibraryUI(state.libraryUI, event)),
         toasts,
       }
     }

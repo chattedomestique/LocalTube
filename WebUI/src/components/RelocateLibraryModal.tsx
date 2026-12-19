@@ -4,6 +4,7 @@ import type { LibraryRelocationMode } from '../types'
 import { formatBytes } from '../utils'
 import { useEscapeKey } from '../lib/useEscapeKey'
 import { QUIET_MS, giveUpAfter } from '../lib/relocationWatch'
+import { relocationChoices } from '../lib/relocationChoices'
 import FocusScope from './FocusScope'
 
 /**
@@ -30,11 +31,15 @@ export default function RelocateLibraryModal() {
   // `slow` offers a way out, `gaveUp` returns the sheet to its options.
   const [slow, setSlow] = useState(false)
   const [gaveUp, setGaveUp] = useState(false)
+  // Moving the library or re-pointing new downloads is a parent's decision
+  // (Swift refuses both without an admin session). Without one, only the safe
+  // "use the files already in this folder" recovery is offered.
+  const admin = state.appMode === 'editor' || state.isEditing
 
   // A brand-new library (nothing downloaded yet) has nothing to move —
   // switch straight away without asking. Derived, not stored, so the
   // effect below only talks to Swift and never sets state.
-  const autoSwitch = !!analysis
+  const autoSwitch = admin && !!analysis
     && analysis.exists && analysis.libraryVideoCount === 0
     && !analysis.isCurrentRoot && analysis.writable
   const autoSwitchPath = autoSwitch ? analysis.path : null
@@ -73,13 +78,14 @@ export default function RelocateLibraryModal() {
   if (!analysis) return null
 
   const run = (mode: LibraryRelocationMode) => {
+    if (!admin && mode !== 'adopt') return
     setGaveUp(false)
     setChosenMode(mode)
     send({ type: 'relocateLibrary', payload: { path: analysis.path, mode } })
   }
 
   const folderName = analysis.path.split('/').filter(Boolean).pop() ?? analysis.path
-  const spaceOk = analysis.freeBytes === 0 || analysis.libraryBytes === 0 || analysis.freeBytes >= analysis.libraryBytes
+  const choices = relocationChoices(analysis, admin)
 
   let blocker: string | null = null
   if (!analysis.exists) blocker = 'That folder no longer exists.'
@@ -89,7 +95,7 @@ export default function RelocateLibraryModal() {
 
   // The old library folder is gone (unplugged drive): there is nothing to
   // move, but the files can still be adopted from wherever they are now.
-  const currentUnreachable = analysis.currentRootReachable === false
+  const currentUnreachable = choices.currentUnreachable
 
   return (
     <FocusScope>
@@ -183,30 +189,34 @@ export default function RelocateLibraryModal() {
                 </Notice>
               )}
               {!analysis.writable && <Notice kind="warning">LocalTube can't write to this folder. You can still adopt files that are already there.</Notice>}
-              {analysis.writable && !spaceOk && <Notice kind="warning">Not enough free space to move the whole library here.</Notice>}
+              {analysis.writable && !choices.spaceOk && <Notice kind="warning">Not enough free space to move the whole library here.</Notice>}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <OptionButton
-                  title="Move library here"
-                  description="Move every channel folder into the new folder and update the library. Recommended when switching to a bigger drive."
-                  disabled={!analysis.canMove || !spaceOk || currentUnreachable}
-                  primary
-                  onClick={() => run('move')}
-                />
+                {choices.move.shown && (
+                  <OptionButton
+                    title="Move library here"
+                    description="Move every channel folder into the new folder and update the library. Recommended when switching to a bigger drive."
+                    disabled={!choices.move.enabled}
+                    primary
+                    onClick={() => run('move')}
+                  />
+                )}
                 <OptionButton
                   title="Use files already in this folder"
                   description={analysis.matchingChannelFolders > 0
                     ? 'The channel folders were moved here in Finder. Re-point the library at them without copying anything.'
                     : 'No channel folders from this library were found here yet.'}
-                  disabled={!analysis.canAdopt}
+                  disabled={!choices.adopt.enabled}
                   onClick={() => run('adopt')}
                 />
-                <OptionButton
-                  title="Only save new downloads here"
-                  description="Leave existing videos where they are (they keep playing from the old folder) and put new downloads in the new folder."
-                  disabled={!analysis.writable}
-                  onClick={() => run('switch')}
-                />
+                {choices.switchOnly.shown && (
+                  <OptionButton
+                    title="Only save new downloads here"
+                    description="Leave existing videos where they are (they keep playing from the old folder) and put new downloads in the new folder."
+                    disabled={!choices.switchOnly.enabled}
+                    onClick={() => run('switch')}
+                  />
+                )}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 20 }}>

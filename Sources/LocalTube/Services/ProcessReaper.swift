@@ -333,7 +333,7 @@ enum ProcessReaper {
             }
             switch found {
             case .unknown:
-                AppLogger.error("ProcessReaper: could not look up pid \(record.pid) (\(record.executable)); keeping its record for the next launch")
+                AppLogger.error("ProcessReaper: could not look up pid \(record.pid) (\(record.executable)); keeping its record so the next launch tries again (a still-running orphan is not stopped now)")
             case .alive(let live):
                 if OrphanDecision.shouldKill(record: record, live: live, now: now) {
                     AppLogger.info("ProcessReaper: killing orphan \(record.executable) pid \(record.pid) (\(record.outputPath))")

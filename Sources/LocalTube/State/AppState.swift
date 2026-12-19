@@ -249,7 +249,15 @@ final class AppState {
     /// Re-reads the gate into the latch. Cheap; called from every path that
     /// can change the watching verdict.
     func refreshLaunchLatch() {
-        launchLatch.setBlocked(downloadGate.isWatching)
+        launchLatch.setBlocked(isQuitting || downloadGate.isWatching)
+    }
+
+    /// Set when the app starts quitting; the latch then stays closed whatever
+    /// the gate does during the exit pump.
+    private(set) var isQuitting = false
+    func markQuitting() {
+        isQuitting = true
+        refreshLaunchLatch()
     }
 
     // MARK: - External hooks (set by WebWindowController)
@@ -1101,12 +1109,12 @@ final class AppState {
     /// watching, some source channel older than `AutoCheckPolicy.staleAfter`
     /// (or never synced) and the throttle open. Clears the failure streak when
     /// nothing is stale.
-    func staleCheckDue(now: Date) -> Bool {
+    func staleCheckDue(now: Date, after: TimeInterval = AutoCheckPolicy.staleAfter) -> Bool {
         guard libraryIsHealthy, libraryFolderAvailable, !autoSyncRunning, !downloadGate.isWatching else { return false }
         if case .missing(let tools) = downloadGate.inputs.dependencies, tools.contains("yt-dlp") { return false }
         let sources = autoSyncSources
         guard !sources.isEmpty else { return false }
-        guard AutoCheckPolicy.isStale(lastSyncedAt: sources.map { $0.lastSyncedAt }, now: now) else {
+        guard AutoCheckPolicy.isStale(lastSyncedAt: sources.map { $0.lastSyncedAt }, now: now, after: after) else {
             staleAttemptStreak = 0
             return false
         }
@@ -1117,15 +1125,15 @@ final class AppState {
     /// call from anywhere, any time; most calls return immediately. Returns
     /// whether a sweep was started.
     @discardableResult
-    func autoCheckIfStale(reason: String) async -> Bool {
+    func autoCheckIfStale(reason: String, after: TimeInterval = AutoCheckPolicy.staleAfter) async -> Bool {
         let now = downloadGate.now
-        guard staleCheckDue(now: now) else { return false }
+        guard staleCheckDue(now: now, after: after) else { return false }
         staleAttemptStreak += 1
         lastAutoSweepAt = now
         AppLogger.info("Auto-check is overdue (\(reason)) — running the catch-up sweep")
         // Only the channels that are themselves overdue: the healthy ones were
         // checked at the window edge and one dead channel must not re-list them.
-        await autoSyncSourceChannels(reason: "catch-up (\(reason))", skipSyncedWithin: AutoCheckPolicy.staleAfter)
+        await autoSyncSourceChannels(reason: "catch-up (\(reason))", skipSyncedWithin: after)
         return true
     }
 
@@ -1139,7 +1147,7 @@ final class AppState {
             await self.requeueDueFailures()
             await self.recheckDependenciesIfMissing()
             if self.wakeSettleSeconds > 0 { _ = await self.settleSleep(self.wakeSettleSeconds) }
-            await self.autoCheckIfStale(reason: "wake")
+            await self.autoCheckIfStale(reason: "wake", after: AutoCheckPolicy.eventStaleAfter)
         }
     }
 
@@ -1149,7 +1157,7 @@ final class AppState {
         Task { [weak self] in
             guard let self else { return }
             if self.wakeSettleSeconds > 0 { _ = await self.settleSleep(self.wakeSettleSeconds) }
-            await self.autoCheckIfStale(reason: "calendar day change")
+            await self.autoCheckIfStale(reason: "calendar day change", after: AutoCheckPolicy.eventStaleAfter)
         }
     }
 
@@ -1216,7 +1224,7 @@ final class AppState {
         if case .missing = downloadGate.inputs.dependencies { return }
         AppLogger.info("Dependencies are back — downloads may resume")
         if dependencyRechecker == nil { await downloadService.resolveToolPaths() }
-        await autoCheckIfStale(reason: "tools found")
+        await autoCheckIfStale(reason: "tools found", after: AutoCheckPolicy.eventStaleAfter)
     }
 
     // MARK: - Dependencies → gate

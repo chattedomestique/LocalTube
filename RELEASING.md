@@ -80,6 +80,7 @@ playlists are untouched) but leaves the version-10 database columns in place,
 forgets exclusions (a deleted source-channel video can be queued again by the
 next check) and loses the download schedule, so 1.0.37 downloads around the
 clock again; upgrading again later restarts the schedule at the defaults
-(23:00–04:00, 5 GB free-space floor). The pre-migration snapshot is in the app's backups folder if you
-want the exact earlier database. Sparkle never offers a downgrade; reinstall
+(23:00–04:00, 5 GB free-space floor). The pre-migration snapshot is in the app's `backups` folder (next to
+`library.sqlite`); to use it, quit the app, delete `library.sqlite-wal` and
+`library.sqlite-shm`, and copy the snapshot over `library.sqlite`. Sparkle never offers a downgrade; reinstall
 the older zip by hand.

@@ -342,7 +342,7 @@ final class DownloadService {
         wakeSettleTask?.cancel(); wakeSettleTask = nil
         helperGuard.setBlocked(true)
         // No sync/banner/thumbnail helper may start while the app is quitting.
-        appState.launchLatch.setBlocked(true)
+        appState.markQuitting()
         let live = appState.downloadQueue.filter { $0.isLive }
         for item in live { item.requestStop(.suspend(reason: "quit")) }
         // Every tree (the items', the adoption probes', the class-B helpers')
@@ -1570,10 +1570,12 @@ final class DownloadService {
 
     /// The length the sync recorded, as a guide for the FIRST check of a video
     /// only. A creator can trim a video after it was listed, so once an
-    /// earlier attempt already found the file shorter than listed (a corrupt
-    /// rejection, still on record) the file is judged without it: one extra
-    /// download, not five, and the probed length replaces the stale one
-    /// (ENG-3). Every other check still applies.
+    /// earlier attempt was rejected as corrupt (still on record; a "too short"
+    /// file is the case this is for, but any corrupt rejection arms it) the
+    /// file is judged without it: one extra download, not five, and the probed
+    /// length replaces the stale one (ENG-3). Every other check (size,
+    /// container, video stream, readable duration) still applies, and a
+    /// relaunch between the requeue and the retry enforces the length once more.
     private func expectedDurationToEnforce(_ videoId: UUID) -> Double? {
         guard let video = appState?.videoById(videoId), video.durationSeconds > 0 else { return nil }
         if video.attemptCount >= 1,

@@ -480,7 +480,7 @@ func runEng3FixTests() async {
     suite("ENG3 ENG-2: a crashing / missing / hanging / confused ffprobe never deletes a good download")
     do {
         let f = await newFlow()
-        f.service.ffprobeTimeout = 1                            // the production value is 60 s
+        f.service.ffprobeTimeout = 1                            // the production value is 60 s (set per case below)
         let cases: [(mode: String, id: String, what: String)] = [
             ("abort", "probeabrt01", "ffprobe dies with SIGABRT"),
             ("exit134", "probe134001", "ffprobe exits 134"),
@@ -491,6 +491,7 @@ func runEng3FixTests() async {
         ]
         var seen = 0
         for c in cases {
+            f.service.ffprobeTimeout = c.mode == "sleep" ? 1 : 20
             f.setFfprobe(c.mode)
             let v = f.addVideo(ytId: c.id, title: c.what, duration: 3)
             await f.service.enqueue(video: v, channel: f.channel)
@@ -539,9 +540,11 @@ func runEng3FixTests() async {
     suite("ENG3 ENG-2: adoption of a finished file survives a crashing or slow ffprobe, and still skips a bad one")
     do {
         let f = await newFlow()
-        f.service.ffprobeTimeout = 1
         try? fm.createDirectory(atPath: f.videosDir(), withIntermediateDirectories: true)
         for (mode, id) in [("sleep", "adoptslow01"), ("abort", "adoptabrt01"), ("invalid", "adoptbad001")] {
+            // Only the hanging fake needs the short limit; the others get a
+            // generous one so a loaded box cannot turn a slow start into a timeout.
+            f.service.ffprobeTimeout = mode == "sleep" ? 1 : 20
             f.setFfprobe(mode)
             let v = f.addVideo(ytId: id, title: "adopt \(mode)")       // added one at a time: the mode applies to this call only
             try? fm.copyItem(atPath: sample, toPath: f.planned(v))

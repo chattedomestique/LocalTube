@@ -203,6 +203,8 @@ func runLifecycle3Tests() async {
     await l3WindowEdgeWakeSettle()
     await l3ClockSetBack()
     await l3LaunchLatch()
+    await l3DailyWakeCatchUp()
+    await l3PhantomGraceAndQuitLatch()
 }
 
 // MARK: - GL-1: the pure rule
@@ -225,6 +227,12 @@ private func l3PolicyTests() {
         checkEqual(AutoCheckPolicy.defaultSkip(forReason: reason), six, "\(reason) skips what was just synced")
     }
     check(AutoCheckPolicy.staleAfter > 24 * 3600 + 3600, "a daily cadence (even a 25 h DST day) is never stale")
+    // LD-1: the heartbeat and the event-driven catch-ups use different thresholds.
+    check(AutoCheckPolicy.eventStaleAfter < 24 * 3600, "a Mac that wakes once a day is stale at every wake")
+    check(AutoCheckPolicy.eventStaleAfter < AutoCheckPolicy.staleAfter)
+    let daily: [Date?] = [now.addingTimeInterval(-24 * 3600)]
+    check(!AutoCheckPolicy.isStale(lastSyncedAt: daily, now: now), "the heartbeat leaves a 24 h old channel alone (no second sweep per day)")
+    check(AutoCheckPolicy.isStale(lastSyncedAt: daily, now: now, after: AutoCheckPolicy.eventStaleAfter), "a wake / day change lists it")
 }
 
 // MARK: - GL-1: an always-on Mac
@@ -481,6 +489,76 @@ private func l3ClockSetBack() async {
     f.clock.now = l3At(17, 3, 0)
     check(f.gate.isWatching, "visible player: watching")
     await f.teardown()
+}
+
+// MARK: - LD-1: a Mac that wakes once a day is listed at every wake
+
+@MainActor
+private func l3DailyWakeCatchUp() async {
+    suite("LD-1 a Mac that wakes once a day at the same time is listed at every wake, not every other day")
+    // Channels last listed 24 h ago; the Mac wakes at 17:00 outside the window.
+    let f = await L3Fixture(start: l3At(19, 17, 0), sources: 2)
+    f.setSynced(1, at: l3At(18, 17, 0))
+    f.setSynced(2, at: l3At(18, 17, 0))
+    await f.tick(120)
+    await f.tick(120)
+    checkEqual(f.net.log.count, 0, "the heartbeat alone does not sweep a 24 h old channel (no evening double sweep)")
+    f.appState.systemDidWake()
+    let listed = await f.waitUntil(5) { f.net.log.count >= 2 }
+    await f.quiesce()
+    check(listed, "the wake lists both channels")
+    checkEqual(Set(f.net.log.map { $0.ref }), Set([l3Ref(1), l3Ref(2)]))
+    checkEqual(f.net.sweepTimes.count, 1, "one sweep")
+    await f.teardown()
+
+    suite("LD-1 the day change catch-up is event-driven too; a channel synced 3 h ago is left alone")
+    let g = await L3Fixture(start: l3At(20, 0, 5), sources: 2)
+    g.setSynced(1, at: l3At(19, 0, 5))                          // 24 h ago
+    g.setSynced(2, at: l3At(19, 21, 5))                         // 3 h ago
+    g.appState.calendarDayDidChange()
+    let ran = await g.waitUntil(5) { g.net.log.count >= 1 }
+    await g.quiesce()
+    check(ran)
+    checkEqual(g.net.log.map { $0.ref }, [l3Ref(1)], "only the overdue channel is listed")
+    await g.teardown()
+}
+
+// MARK: - LD-2 / LD-3: a phantom grace and the quit latch
+
+@MainActor
+private func l3PhantomGraceAndQuitLatch() async {
+    suite("LD-2 a clock set back past the close time forgets it: the wrong clock catching up does not revive the grace")
+    let f = await L3Fixture(start: l3At(19, 1, 50), sources: 0)
+    f.gate.playerDidAppear()
+    f.clock.now = l3At(19, 2, 0)
+    f.gate.playerDidDisappear()
+    f.clock.now = l3At(19, 2, 5)
+    f.gate.reevaluate(reason: "tick")
+    check(!f.gate.isWatching)
+    f.clock.now = l3At(19, 1, 0)                                // the owner corrects the clock
+    f.gate.reevaluate(reason: "clock change")
+    check(!f.gate.isWatching)
+    var changes = 0
+    f.appState.onGateVerdictChanged = { _, _ in changes += 1 }
+    f.clock.now = l3At(19, 2, 0, 30)                            // an hour later the wrong clock reaches 02:00:30 again
+    f.gate.reevaluate(reason: "tick")
+    check(!f.gate.isWatching, "no phantom 120 s of watching")
+    check(f.gate.state.allowsDownloads, "still open")
+    check(!f.appState.launchLatch.isBlocked, "helpers may start")
+    checkEqual(changes, 0, "nothing was killed")
+    await f.teardown()
+
+    suite("LD-3 the quit latch stays closed whatever the gate does during the exit pump")
+    let g = await L3Fixture(start: l3At(19, 1, 50), sources: 0)
+    check(!g.appState.launchLatch.isBlocked)
+    g.appState.markQuitting()
+    check(g.appState.launchLatch.isBlocked, "closed at quit")
+    g.gate.setFreeBytes(1)                                      // a verdict change refreshes the latch
+    g.gate.reevaluate(reason: "tick")
+    g.appState.refreshLaunchLatch()
+    g.appState.gateHeartbeat()
+    check(g.appState.launchLatch.isBlocked, "still closed after verdict changes, the heartbeat and an explicit refresh")
+    await g.teardown()
 }
 
 // MARK: - PS-1: the launch latch

@@ -141,6 +141,13 @@ struct WatchingTracker: Equatable, Sendable {
     mutating func playerOpened() { playerVisible = true; closedAt = nil }
     mutating func playerClosed(at now: Date) { playerVisible = false; closedAt = now }
 
+    /// A close time in the future means the clock was stepped back after the
+    /// player closed; forget it, or the wrong clock re-reaching that instant
+    /// would revive a grace that is long over.
+    mutating func discardFutureClose(at now: Date) {
+        if !playerVisible, let c = closedAt, now < c { closedAt = nil }
+    }
+
     func isWatching(at now: Date) -> Bool {
         if playerVisible { return true }
         // A clock stepped back past the close time must not revive a grace

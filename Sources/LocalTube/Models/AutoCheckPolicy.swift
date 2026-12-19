@@ -15,10 +15,15 @@ import Foundation
 // that are due (`shouldList`), so one dead channel is retried alone.
 
 enum AutoCheckPolicy {
-    /// A source channel not synced for this long is stale. Longer than the 24 h
-    /// cadence of the window edge, so an always-on Mac never goes stale between
-    /// two edges; a Mac that slept through a window is caught up when it wakes.
+    /// A source channel not synced for this long is stale to the 60 s
+    /// HEARTBEAT. Longer than the 24 h cadence of the window edge, so an
+    /// always-on Mac never goes stale between two edges (no second sweep in the
+    /// evening).
     static let staleAfter: TimeInterval = 26 * 3600
+    /// The same test for the EVENT-driven catch-ups (wake, day change, tools
+    /// found): such an event proves the Mac was away, so a Mac that wakes once a
+    /// day at the same time is listed at every wake instead of every other day.
+    static let eventStaleAfter: TimeInterval = 20 * 3600
     /// A sweep that is neither the window edge nor a manual check (launch,
     /// reconnect, replay after playback) skips channels synced more recently.
     static let recentlySyncedSkip: TimeInterval = 6 * 3600
@@ -68,10 +73,10 @@ enum AutoCheckPolicy {
 
     /// `lastSyncedAt` of every source channel (nil = never synced). No source
     /// channels means nothing to check.
-    static func isStale(lastSyncedAt: [Date?], now: Date) -> Bool {
+    static func isStale(lastSyncedAt: [Date?], now: Date, after: TimeInterval = staleAfter) -> Bool {
         lastSyncedAt.contains { last in
             guard let last else { return true }
-            return now.timeIntervalSince(last) > staleAfter
+            return now.timeIntervalSince(last) > after
         }
     }
 

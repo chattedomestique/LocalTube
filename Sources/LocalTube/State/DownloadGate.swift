@@ -76,7 +76,11 @@ final class DownloadGate {
     // MARK: Derived reads
 
     /// Tracker verdict including the release grace.
-    var isWatching: Bool { tracker.isWatching(at: nowProvider()) }
+    var isWatching: Bool {
+        let now = nowProvider()
+        tracker.discardFutureClose(at: now)
+        return tracker.isWatching(at: now)
+    }
 
     /// True ONLY while the player panel is on screen (no grace). Used for UI-event deferral.
     var isPlayerVisible: Bool { tracker.playerVisible }
@@ -170,6 +174,7 @@ final class DownloadGate {
         guard configured else { return .closedOutsideWindow(opensAt: nil) }
         var i = inputs
         let now = nowProvider()
+        tracker.discardFutureClose(at: now)
         i.isWatching = tracker.isWatching(at: now)
         return DownloadGateEvaluator.evaluate(i, now: now, calendar: calendarProvider())
     }

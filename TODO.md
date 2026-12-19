@@ -18,31 +18,31 @@ pause while a video is watched, and never lose a video.
       run: watching > library missing > tools missing > low disk > window.
       Fails closed until configured. Window 23:00–04:00 (configurable in
       Settings → Downloads).
-- [ ] **★ Nothing downloads while a video is watched** *(engine done; player/shell wiring pending verification)* — the player panel
+- [x] **★ Nothing downloads while a video is watched** *(proven by Linux tests and three adversarial reviews; Mac check pending, AUDIT_2026-12.md §8)* — the player panel
       opening kills the whole yt-dlp/ffmpeg process tree (≤ 300 ms target),
       keeps the `.part`, returns the item to the queue with progress; it
       resumes by itself 120 s after the player closes.
-- [ ] **★ Manual/automatic check for new videos any time** *(pending shell wiring verification)*; new videos are
+- [x] **★ Manual/automatic check for new videos any time** *(tested; Mac check pending)*; new videos are
       queued immediately and downloaded in the window.
-- [ ] **Pipeline airtight** *(built and tested; adversarial loss-matrix review pending)* — stable `<id>-<uuid8>.mp4` names persisted at
+- [x] **Pipeline airtight** *(loss matrix L1–L22 proven in AUDIT_2026-12.md §5; three adversarial rounds)* — stable `<id>-<uuid8>.mp4` names persisted at
       start, ffprobe validation of every finished file, failure taxonomy +
       backoff + circuit breaker, ordered column-scoped DB writes, orphan
       reaper, deleted source-channel videos stay deleted, relocation merge
       never deletes a good source, mass-missing hold on verify.
-- [ ] **Security** *(pending verification)* — Swift-side bridge authorization (viewer cannot reach
+- [x] **Security** *(reviewed; remaining hardening deferred, AUDIT §7)* — Swift-side bridge authorization (viewer cannot reach
       admin messages), relocation bound to the native picker, id/URL/length
       validation, containment-checked deletes, `--` before every URL (no `--ignore-config`: the owner's yt-dlp config keeps working).
-- [ ] **WebUI Playback Mode** *(pending verification)* — the WebView stops animating/compositing while
+- [x] **WebUI Playback Mode** *(tested in a headless browser; GPU saving to be confirmed on the Mac)* — the WebView stops animating/compositing while
       the native player is up; download status card/chip/popover; child
       viewers never see download machinery.
-- [ ] **CI** *(pending first green run)* — Linux `core-tests` job runs the Foundation-only core
+- [x] **CI** *(green on every push)* — Linux `core-tests` job runs the Foundation-only core
       (`Scripts/typecheck-core.sh --test`) on every PR.
-- [ ] **Needs a Mac to confirm** — the manual checklist in AUDIT_2026-12.md.
-- [ ] **Pause progress survives a relaunch** — only kept in memory today (the
-      `.part` and reserved path ARE persisted, so yt-dlp still resumes).
-      Needs a column-scoped progress writer.
-- [ ] **`downloaded_at` is not persisted** by `finalizeDownload` (in-memory
-      only); the Added-order sort after a relaunch uses the creation time.
+- [ ] **Needs a Mac to confirm** — the checklist in AUDIT_2026-12.md §8 (nothing in this release has run on a real Mac yet).
+- [x] **Pause progress survives a relaunch** — `LibraryStore.persistDownloadQueued`
+      writes the paused progress; the `.part` and reserved path were already
+      persisted (test: P1a LM-9).
+- [x] **`downloaded_at` is persisted** by `finalizeDownload` (finish time, not
+      queue time).
 - [ ] **Deferred on purpose** (all need a Mac to verify): admin auto-lock,
       PIN KDF/recovery redesign, WebView navigation lock, Sparkle gentle
       reminders, `.part` leftover cleanup button, Swift 6 mode.

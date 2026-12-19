@@ -214,13 +214,15 @@ func runP2LifecycleFixTests() async {
 // MARK: - Pure pieces
 
 private func p2PurePolicyTests() {
-    suite("AutoCheckPolicy: stale after 20 h, a never-synced channel is stale, no sources = nothing")
+    suite("AutoCheckPolicy: stale after 26 h (past the 24 h window cadence), a never-synced channel is stale, no sources = nothing")
     let now = p2At(12)
     check(!AutoCheckPolicy.isStale(lastSyncedAt: [], now: now))
     check(AutoCheckPolicy.isStale(lastSyncedAt: [nil], now: now), "never synced")
     check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-19 * 3600)], now: now))
-    check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-20 * 3600)], now: now), "exactly 20 h is not yet stale")
-    check(AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-20 * 3600 - 1)], now: now))
+    check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-24 * 3600)], now: now), "a daily cadence is never stale")
+    check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-25 * 3600)], now: now), "a 25 h day (DST) is not stale")
+    check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-26 * 3600)], now: now), "exactly 26 h is not yet stale")
+    check(AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(-26 * 3600 - 1)], now: now))
     check(AutoCheckPolicy.isStale(lastSyncedAt: [now, now.addingTimeInterval(-30 * 3600)], now: now), "any stale channel counts")
     check(!AutoCheckPolicy.isStale(lastSyncedAt: [now.addingTimeInterval(3600)], now: now), "a clock set back is not stale")
 
@@ -325,12 +327,12 @@ private func p2StalenessCatchUp() async {
     checkEqual(f.appState.channelById(ch.id)?.lastSyncedAt, f.clock.now, "stamped with the gate's clock")
     let again = await f.appState.autoCheckIfStale(reason: "test")
     check(!again, "fresh: nothing to catch up")
-    f.clock.advance(19 * 3600)
-    let at19 = await f.appState.autoCheckIfStale(reason: "test")
-    check(!at19, "19 h later: still fresh")
+    f.clock.advance(25 * 3600)
+    let at25 = await f.appState.autoCheckIfStale(reason: "test")
+    check(!at25, "25 h later: still fresh (an always-on Mac is never swept between two daily edges)")
     f.clock.advance(2 * 3600)
-    let at21 = await f.appState.autoCheckIfStale(reason: "test")
-    check(at21, "21 h later: stale, so the daily check is caught up")
+    let at27 = await f.appState.autoCheckIfStale(reason: "test")
+    check(at27, "27 h later: stale, so the daily check is caught up")
     checkEqual(f.calls.count, 2)
     await f.teardown()
 

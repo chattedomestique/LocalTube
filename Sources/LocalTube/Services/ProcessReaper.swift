@@ -163,9 +163,26 @@ struct LiveProcessInfo: Equatable {
     }
 }
 
+/// What a pid lookup learned. `unknown` is NOT `gone`: `ps` timed out or could
+/// not be launched, so nothing is known about the process (PS-4).
+enum LiveProcessLookup: Equatable {
+    case alive(LiveProcessInfo)
+    case gone
+    case unknown
+}
+
 protocol LiveProcessInspector {
     /// nil when no process with that pid exists.
     func inspect(pid: pid_t) -> LiveProcessInfo?
+    /// Tri-state lookup; `timeout` caps the `ps` run. The default maps
+    /// `inspect` (nil = gone), for inspectors that cannot fail to answer.
+    func lookup(pid: pid_t, timeout: TimeInterval) -> LiveProcessLookup
+}
+
+extension LiveProcessInspector {
+    func lookup(pid: pid_t, timeout: TimeInterval) -> LiveProcessLookup {
+        inspect(pid: pid).map { .alive($0) } ?? .gone
+    }
 }
 
 /// `ps -ww -p <pid> -o lstart=,command=` with a fixed C locale so `lstart` is
@@ -174,14 +191,32 @@ protocol LiveProcessInspector {
 /// the output is not a terminal, so a long Homebrew interpreter path is not
 /// cut into something `isDownloadTool` no longer recognises (LC-7).
 struct PsProcessInspector: LiveProcessInspector {
+    /// Runs `ps` (path, arguments, timeout) -> stdout, nil on launch failure or
+    /// timeout. Tests replace it to simulate a `ps` that does not answer.
+    var capture: @Sendable (String, [String], TimeInterval) -> String? = { path, arguments, timeout in
+        ShellRunner.captureDirect(path, arguments: arguments, timeout: timeout)
+    }
+
     func inspect(pid: pid_t) -> LiveProcessInfo? {
+        if case .alive(let info) = lookup(pid: pid, timeout: 0.5) { return info }
+        return nil
+    }
+
+    func lookup(pid: pid_t, timeout: TimeInterval) -> LiveProcessLookup {
+        guard pid > 0 else { return .gone }
+        // The kernel answers "no such process" by itself; `ps` is only asked
+        // about pids that exist, so a failed `ps` can never read as "gone".
+        guard ShellRunner.isProcessAlive(pid) else { return .gone }
         // Direct exec, no shell; pid is an Int32 we format ourselves. `ps -p`
-        // prints nothing when the pid does not exist.
-        guard pid > 0, let ps = ShellRunner.systemPS(),
-              let text = ShellRunner.captureDirect(ps, arguments: ["-ww", "-p", "\(pid)", "-o", "lstart=,command="])
-        else { return nil }
-        guard let line = text.split(whereSeparator: { $0 == "\n" }).first else { return nil }
-        return Self.parse(line: String(line))
+        // prints nothing when the pid does not exist (it may have just exited).
+        guard let ps = ShellRunner.systemPS(),
+              let text = capture(ps, ["-ww", "-p", "\(pid)", "-o", "lstart=,command="], timeout)
+        else { return .unknown }
+        guard let line = text.split(whereSeparator: { $0 == "\n" })
+            .first(where: { !$0.allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" } })
+        else { return .gone }
+        guard let info = Self.parse(line: String(line)) else { return .unknown }
+        return .alive(info)
     }
 
     private static let months = ["jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -269,9 +304,16 @@ enum OrphanDecision {
 
 enum ProcessReaper {
     /// Kills the process tree of every stored record that still matches a live
-    /// process, then clears the store. Returns the pids that were killed.
-    /// Run at launch before downloads resume; blocks (≤ ~2.5 s per orphan)
-    /// until they are gone so the resumed yt-dlp cannot race them.
+    /// process, then removes the records it dealt with. Returns the pids that
+    /// were killed. Run at launch before downloads resume; blocks (≤ ~2.5 s per
+    /// orphan) until they are gone so the resumed yt-dlp cannot race them.
+    ///
+    /// A record whose process `ps` could not be asked about (`unknown`, PS-4:
+    /// timeout / not launchable, retried once with a longer cap) is KEPT, so
+    /// the next launch tries again; deleting it would let a resumed download
+    /// start a second writer on the same `.part`. Only gone, recycled and
+    /// killed records are removed. After one record failed both tries `ps` is
+    /// treated as down and the remaining records get a single quick try.
     ///
     /// `terminate` defaults to a synchronous tree kill; tests inject a fake.
     @discardableResult
@@ -282,15 +324,27 @@ enum ProcessReaper {
         now: Date = Date()
     ) -> [pid_t] {
         var killed: [pid_t] = []
+        var retryAllowed = true
         for record in store.all() {
-            let live = inspector.inspect(pid: record.pid)
-            if OrphanDecision.shouldKill(record: record, live: live, now: now) {
-                AppLogger.info("ProcessReaper: killing orphan \(record.executable) pid \(record.pid) (\(record.outputPath))")
-                terminate(record.pid)
-                killed.append(record.pid)
+            var found = inspector.lookup(pid: record.pid, timeout: 0.5)
+            if found == .unknown, retryAllowed {
+                found = inspector.lookup(pid: record.pid, timeout: 2)
+                if found == .unknown { retryAllowed = false }
+            }
+            switch found {
+            case .unknown:
+                AppLogger.error("ProcessReaper: could not look up pid \(record.pid) (\(record.executable)); keeping its record for the next launch")
+            case .alive(let live):
+                if OrphanDecision.shouldKill(record: record, live: live, now: now) {
+                    AppLogger.info("ProcessReaper: killing orphan \(record.executable) pid \(record.pid) (\(record.outputPath))")
+                    terminate(record.pid)
+                    killed.append(record.pid)
+                }
+                store.remove(pid: record.pid)
+            case .gone:
+                store.remove(pid: record.pid)
             }
         }
-        store.removeAll()
         return killed
     }
 }
@@ -326,10 +380,12 @@ struct PsProcessLister: ProcessLister {
 /// Deliberately strict — a wrong match kills somebody's process, a miss costs
 /// one recoverable download: ALL of these must hold
 ///   * its parent is gone (`ppid` is launchd/init);
-///   * the executable is yt-dlp, a python running yt-dlp, or an ffmpeg that is
-///     writing one of yt-dlp's in-progress files (`.part`, `.temp.`, `.ytdl`,
-///     `.f<digits>.<ext>`); ffprobe only reads and is never matched;
-///   * its command line names a path inside one of our library roots.
+///   * the executable is named yt-dlp (`yt-dlp`, `yt-dlp_macos`,
+///     `yt-dlp_macos_legacy`), a python with a yt-dlp ARGUMENT, or an ffmpeg
+///     that is working on one of yt-dlp's in-progress files (see
+///     `isInProgressFile`); ffprobe only reads and is never matched;
+///   * its command line names a path inside one of our library roots, at a
+///     path boundary (PS-3).
 enum LegacyOrphanSweep {
 
     static func parse(psOutput: String) -> [ProcessListEntry] {
@@ -352,10 +408,53 @@ enum LegacyOrphanSweep {
         return entries
     }
 
+    /// What yt-dlp's ffmpeg is working on, in its (lower-cased) command line:
+    ///   * `.part` / `.part-Frag<n>` / `.ytdl` as a file SUFFIX: followed by the
+    ///     end of the argument, never more name (`Kids.Party/`, `x.part1.mp4`);
+    ///   * `<stem>.f<digits>.<ext>`: a merge input; `<ext>` must end the
+    ///     argument (`Race.F1.2026.mp4` is not one);
+    ///   * `<stem>.temp.<ext>` as the LAST argument behind yt-dlp's `file:`
+    ///     prefix: the merge / post-processing OUTPUT. The same name read as an
+    ///     input (`-i movie.temp.mp4 -an out.mp4`) is somebody's own ffmpeg.
+    /// `<stem>` is a non-empty file name, so a directory called `x.temp.y` or
+    /// `.f1.mp4` with nothing before it does not count.
     private static func isInProgressFile(_ lowercasedCommand: String) -> Bool {
-        if lowercasedCommand.contains(".part") || lowercasedCommand.contains(".temp.")
-            || lowercasedCommand.contains(".ytdl") { return true }
-        return lowercasedCommand.range(of: #"\.f[0-9]+\.[a-z0-9]+"#, options: .regularExpression) != nil
+        let end = #"(?=$|[\s"'])"#
+        let patterns = [
+            #"\.part(?:-frag[0-9]*)?"# + end,
+            #"\.ytdl"# + end,
+            #"[^/\s:]\.f[0-9]+\.[a-z0-9]{2,5}"# + end,
+            #"(?:^|\s)file:.*[^/\s:]\.temp\.[a-z0-9]{2,5}$"#,
+        ]
+        return patterns.contains { lowercasedCommand.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    /// yt-dlp as a program name (script, PyInstaller build, legacy build).
+    private static let ytDlpNames: Set<String> = ["yt-dlp", "yt-dlp_macos", "yt-dlp_macos_legacy"]
+
+    private static func baseName(of token: Substring) -> String {
+        (token.split(separator: "/").last.map(String.init) ?? String(token)).lowercased()
+    }
+
+    /// Lower-cased base name of the first token of a `ps` command line.
+    static func executableName(ofCommand command: String) -> String {
+        guard let first = command.split(whereSeparator: { $0 == " " || $0 == "\t" }).first else { return "" }
+        return baseName(of: first)
+    }
+
+    /// `<root>/` must start a path: at the beginning of the command or right
+    /// after a space, `=` or `:` (`file:/root/..`, `--paths=/root`). Mid-path
+    /// (`/Volumes/Backup/Users/dad/Movies/LocalTube/x`) is another folder.
+    private static func mentions(_ command: String, root: String) -> Bool {
+        let needle = root + "/"
+        var from = command.startIndex
+        while from < command.endIndex, let hit = command.range(of: needle, range: from..<command.endIndex) {
+            if hit.lowerBound == command.startIndex { return true }
+            let before = command[command.index(before: hit.lowerBound)]
+            if before == " " || before == "\t" || before == "=" || before == ":" { return true }
+            from = command.index(after: hit.lowerBound)
+        }
+        return false
     }
 
     static func isLegacyOrphan(
@@ -365,17 +464,18 @@ enum LegacyOrphanSweep {
         ownPid: pid_t = getpid()
     ) -> Bool {
         guard entry.pid > 1, entry.pid != ownPid, orphanParents.contains(entry.ppid) else { return false }
-        let lower = entry.command.lowercased()
-        let first = entry.command.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
-        let name = (first.split(separator: "/").last.map(String.init) ?? first).lowercased()
+        let tokens = entry.command.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = tokens.first else { return false }
+        let name = baseName(of: first)
 
         let ours: Bool
-        if name.hasPrefix("yt-dlp") {
+        if ytDlpNames.contains(name) {
             ours = true
         } else if name.hasPrefix("python") {
-            ours = lower.contains("yt-dlp")
+            // The script's own name, not a substring: `yt-dlp-wrapper.py` is not yt-dlp.
+            ours = tokens.dropFirst().contains { ytDlpNames.contains(baseName(of: $0)) || baseName(of: $0) == "yt_dlp" }
         } else if name.hasPrefix("ffmpeg") {
-            ours = isInProgressFile(lower)
+            ours = isInProgressFile(entry.command.lowercased())
         } else {
             ours = false
         }
@@ -385,7 +485,7 @@ enum LegacyOrphanSweep {
             var trimmed = root
             while trimmed.count > 1, trimmed.hasSuffix("/") { trimmed.removeLast() }
             guard trimmed.count > 1 else { return false }   // "" and "/" would match everything
-            return entry.command.contains(trimmed + "/")
+            return mentions(entry.command, root: trimmed)
         }
     }
 }

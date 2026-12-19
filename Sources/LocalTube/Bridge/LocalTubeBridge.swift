@@ -1009,11 +1009,14 @@ final class LocalTubeBridge: NSObject, WKScriptMessageHandler {
         let videosBefore = appState.library.allVideos.count
         Task { [weak self] in
             guard let self, let appState = self.appState else { return }
-            await appState.autoSyncSourceChannels(reason: "manual")
+            await appState.autoSyncSourceChannels(reason: "manual", skipSyncedWithin: 0)
             self.emitter.emitStateUpdate(appState)
             // Postponed, interrupted by a video, or another sweep still
             // running: no verdict yet.
             guard !postponed, !appState.downloadGate.isWatching, appState.syncingChannelIds.isEmpty else { return }
+            // The sweep can outlast the grown-up's Admin session: the verdict
+            // talks about downloads, so a child must never see it.
+            guard appState.isAdminSession else { return }
             let found = max(0, appState.library.allVideos.count - videosBefore)
             let toast = BridgeCopy.manualCheckToast(channels: appState.channels, startedAt: startedAt, newVideos: found)
             self.emitter.emitToast(toast.message, kind: toast.kind)

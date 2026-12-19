@@ -342,10 +342,12 @@ func runUpgradeScenarioTests() async {
     var events: [DownloadEvent] = []
     service.eventHandler = { events.append($0) }
     appState.refreshLibraryFolderAvailability()
+    // AppDelegate's order: bootstrapAppState configures the gate (fails closed
+    // until then) BEFORE the launch task loads the library.
+    gate.configure(settings: appState.settings)
 
     await appState.loadLibrary()                      // opens the DB: backup + migration 10 + load + heal
     check(appState.libraryLoadError == nil, "library loads: \(appState.libraryLoadError ?? "")")
-    gate.configure(settings: appState.settings)
     let migratedVersion = (try? await db.schemaVersion()) ?? -1
     checkEqual(migratedVersion, 10, "migrated to v10")
 

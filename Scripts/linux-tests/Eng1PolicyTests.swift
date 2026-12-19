@@ -3,8 +3,9 @@ import Foundation
 // Pure policy tests for the engine's second fix pass (ENG1):
 //
 //   CG-5   the yt-dlp format presets: exact strings, H.264 + AAC first, AV1/VP9 kept out while
-//          anything else exists, height caps kept, an unconstrained tail so a download can never
-//          fail for format reasons alone, and no codec verdict anywhere in the validator.
+//          anything else exists, height caps kept, an unconstrained tail so that for every codec
+//          pair YouTube serves a download does not fail for format reasons alone, and no codec
+//          verdict anywhere in the validator.
 //   CG-12  an offline night is an environment hold (no attempt budget, breaker), not per-video
 //          failures, and says "No internet connection".
 //   P1b    the runner's "not launched" exit code is mirrored in the classifier as a pause.
@@ -37,7 +38,8 @@ func runEng1PolicyTests() {
     checkEqual(DownloadQuality.p360.ytDlpFormat,
                "bestvideo[vcodec^=avc1][height<=360]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=360]+bestaudio/bestvideo[vcodec!*=av01][vcodec!*=vp09][vcodec!*=vp9][height<=360]+bestaudio[acodec^=mp4a]/best[vcodec!*=av01][vcodec!*=vp09][vcodec!*=vp9][height<=360]/bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]+bestaudio/bestvideo[height<=360]+bestaudio[acodec^=mp4a]/bestvideo[height<=360]+bestaudio/best[height<=360]/bestvideo+bestaudio/best")
     checkEqual(DownloadQuality.best.ytDlpFormat, DownloadQuality.p1080.ytDlpFormat, "best is capped at 1080p too")
-    checkEqual(DownloadQuality.audio.ytDlpFormat, "bestaudio[ext=m4a]/bestaudio", "audio-only keeps preferring AAC and never fails")
+    checkEqual(DownloadQuality.audio.ytDlpFormat, "bestaudio[ext=m4a]/bestaudio/best",
+               "audio-only prefers AAC, then any audio, then a muxed-only video (a remux still gives a valid .mp4)")
     for (q, h) in [(DownloadQuality.p1080, 1080), (.p720, 720), (.p480, 480), (.p360, 360)] {
         checkEqual(q.ytDlpFormat, ladder(h), "\(q) matches the documented ladder")
     }
@@ -59,7 +61,7 @@ func runEng1PolicyTests() {
               "\(q): H.264 above the cap beats AV1/VP9 within it")
         // 4. AAC is asked for before "any audio" wherever there is a choice.
         check(branches[0].hasSuffix(a) && branches[2].hasSuffix(a) && branches[4].hasSuffix(a) && branches[6].hasSuffix(a), "\(q): AAC first")
-        // 5. The never-fail tail: unconstrained, so a download cannot fail for format reasons alone.
+        // 5. The unconstrained tail: for every codec pair YouTube serves, a download does not fail for format reasons alone.
         checkEqual(Array(branches.suffix(2)), ["bestvideo+bestaudio", "best"], "\(q): unconstrained tail")
         // 6. The old container shortcuts, which could pick AV1-in-mp4, are gone.
         check(!q.ytDlpFormat.contains("[ext=mp4]"), "\(q): no [ext=mp4] shortcut")

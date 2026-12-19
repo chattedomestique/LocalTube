@@ -143,10 +143,20 @@ struct WatchingTracker: Equatable, Sendable {
 
     func isWatching(at now: Date) -> Bool {
         if playerVisible { return true }
-        if let c = closedAt { return now.timeIntervalSince(c) < graceSeconds }
+        // A clock stepped back past the close time must not revive a grace
+        // that is long over (it would block downloads for hours): negative
+        // elapsed time counts as expired.
+        if let c = closedAt {
+            let elapsed = now.timeIntervalSince(c)
+            return elapsed >= 0 && elapsed < graceSeconds
+        }
         return false
     }
 
-    /// When the grace ends (nil while the player is visible or never was).
-    func graceEnds() -> Date? { playerVisible ? nil : closedAt?.addingTimeInterval(graceSeconds) }
+    /// When the grace ends (nil while the player is visible, never was, or the
+    /// clock was set back past the close time: that grace counts as over).
+    func graceEnds(at now: Date) -> Date? {
+        guard !playerVisible, let c = closedAt, now.timeIntervalSince(c) >= 0 else { return nil }
+        return c.addingTimeInterval(graceSeconds)
+    }
 }

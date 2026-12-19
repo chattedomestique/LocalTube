@@ -305,5 +305,82 @@ func runDatabaseDownloadStateTests() async {
         checkEqual(old.youtubeVideoId, "codecAAAAAA")
     } catch { check(false, "codable: \(error)") }
 
+    // ---- rewritePathPrefix (DS-4) ----------------------------------------------------------
+    // The relocation rewrites stored paths with substr(), not LIKE: '%' and '_' in a folder
+    // name are wildcards to LIKE, non-ASCII must match byte for byte, and a SIBLING folder
+    // ('/a/100%_Pure é2') must never be touched by the prefix '/a/100%_Pure é/'.
+    suite("rewritePathPrefix: '%', '_', non-ASCII and sibling prefixes (videos, thumbnails, banners)")
+    do {
+        let old = "/a/100%_Pure é/"
+        let new = "/b/Neu 100%_Pure é/"
+        let owner = await dstChannel(db, folder: "rewrite-owner")
+        func video(_ ytId: String, path: String, thumb: String = "") -> Video {
+            var v = dstVideo(owner, ytId)
+            v.localFilePath = path
+            v.thumbnailPath = thumb
+            return v
+        }
+        let inside = video("rwInsideAAA", path: old + "chan/videos/x.mp4", thumb: old + "chan/thumbs/x.jpg")
+        let nested = video("rwNestedAAA", path: old + "100%_Pure é/inner.mp4")             // prefix text repeated deeper
+        let sibling = video("rwSiblingAA", path: "/a/100%_Pure é2/chan/videos/y.mp4", thumb: "/a/100%_Pure é2/t.jpg")
+        let wildcard = video("rwWildcard1", path: "/a/100ABC_Pure é/z.mp4")                // matches LIKE '/a/100%_Pure é/%'
+        let wildcard2 = video("rwWildcard2", path: "/a/100%XPure é/z.mp4")                 // '_' as a wildcard
+        let upper = video("rwCaseAAAA1", path: "/A/100%_PURE É/c.mp4")                     // other case
+        let relative = video("rwRelative1", path: "relative/" + old + "r.mp4")             // not a prefix
+        let empty = video("rwEmptyAAA1", path: "")
+        let exact = video("rwExactAAA1", path: "/a/100%_Pure é")                           // the folder itself has no trailing '/'
+        let all = [inside, nested, sibling, wildcard, wildcard2, upper, relative, empty, exact]
+        try await db.insertVideos(all)
+        let bannerOwner = Channel(displayName: "Banner", type: .custom, folderName: "rewrite-banner",
+                                  bannerPath: old + "chan/banner.jpg")
+        let bannerSibling = Channel(displayName: "Banner2", type: .custom, folderName: "rewrite-banner2",
+                                    bannerPath: "/a/100%_Pure é2/chan/banner.jpg")
+        try await db.insertChannel(bannerOwner)
+        try await db.insertChannel(bannerSibling)
+
+        // Both prefixes must end with "/": the guard refuses anything else without touching a row.
+        var refused = 0
+        do { _ = try await db.rewritePathPrefix(from: "/a/100%_Pure é", to: new) } catch { refused += 1 }
+        do { _ = try await db.rewritePathPrefix(from: old, to: "/b/Neu") } catch { refused += 1 }
+        checkEqual(refused, 2, "a prefix without a trailing '/' is refused")
+        let before = await dstOne(db, owner, sibling.id)
+        checkEqual(before?.localFilePath ?? "", sibling.localFilePath, "nothing changed by the refusals")
+
+        let changed = try await db.rewritePathPrefix(from: old, to: new)
+        // inside: path + thumb, nested: path = 3 video columns; the owner's banner = 1.
+        checkEqual(changed, 4, "exactly the rows under the prefix: 2 videos' paths + 1 thumbnail + 1 banner")
+
+        var rows: [UUID: Video] = [:]
+        for v in all { if let got = await dstOne(db, owner, v.id) { rows[v.id] = got } }
+        func path(_ v: Video) -> String { rows[v.id]?.localFilePath ?? "<missing>" }
+        func thumb(_ v: Video) -> String { rows[v.id]?.thumbnailPath ?? "<missing>" }
+        checkEqual(path(inside), new + "chan/videos/x.mp4", "'%' and '_' in the prefix are literal")
+        checkEqual(thumb(inside), new + "chan/thumbs/x.jpg")
+        checkEqual(path(nested), new + "100%_Pure é/inner.mp4", "only the leading prefix is replaced, not a repeat deeper down")
+        checkEqual(path(sibling), sibling.localFilePath, "sibling folder '/a/100%_Pure é2' is untouched")
+        checkEqual(thumb(sibling), sibling.thumbnailPath)
+        checkEqual(path(wildcard), wildcard.localFilePath, "'%' is not a wildcard")
+        checkEqual(path(wildcard2), wildcard2.localFilePath, "'_' is not a wildcard")
+        checkEqual(path(upper), upper.localFilePath, "matching is case-sensitive and exact")
+        checkEqual(path(relative), relative.localFilePath, "a relative path that merely contains the text")
+        checkEqual(path(empty), "", "an empty path stays empty")
+        checkEqual(path(exact), exact.localFilePath, "the folder without its trailing '/' is not under the prefix")
+
+        let channels = try await db.fetchAllChannels()
+        checkEqual(channels.first { $0.id == bannerOwner.id }?.bannerPath ?? "", new + "chan/banner.jpg", "banner rewritten")
+        checkEqual(channels.first { $0.id == bannerSibling.id }?.bannerPath ?? "", bannerSibling.bannerPath, "sibling banner untouched")
+
+        // Idempotent: a second run finds nothing under the old prefix.
+        let again = try await db.rewritePathPrefix(from: old, to: new)
+        checkEqual(again, 0, "nothing left under the old prefix")
+        // And the way back restores the originals (the rollback of a relocation).
+        let back = try await db.rewritePathPrefix(from: new, to: old)
+        checkEqual(back, 4)
+        let restoredInside = await dstOne(db, owner, inside.id)
+        let restoredNested = await dstOne(db, owner, nested.id)
+        checkEqual(restoredInside?.localFilePath ?? "", inside.localFilePath, "round trip")
+        checkEqual(restoredNested?.localFilePath ?? "", nested.localFilePath, "round trip (nested)")
+    } catch { check(false, "rewritePathPrefix: \(error)") }
+
     await db.close()
 }

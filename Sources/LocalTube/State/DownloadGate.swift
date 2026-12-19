@@ -90,7 +90,7 @@ final class DownloadGate {
         guard configured else { return nil }
         let now = nowProvider()
         var candidates: [Date] = []
-        if let grace = tracker.graceEnds(), grace > now { candidates.append(grace) }
+        if let grace = tracker.graceEnds(at: now), grace > now { candidates.append(grace) }
         if inputs.schedule.enabled {
             let cal = calendarProvider()
             let window = inputs.schedule.window
@@ -279,7 +279,7 @@ final class DownloadGate {
             break
         }
         if let next = nextWindowOpen { out["nextOpensAt"] = iso.string(from: next) }
-        if let grace = tracker.graceEnds(), grace > now { out["graceEndsAt"] = iso.string(from: grace) }
+        if let grace = tracker.graceEnds(at: now), grace > now { out["graceEndsAt"] = iso.string(from: grace) }
         if let lastFinishedAt { out["lastFinishedAt"] = iso.string(from: lastFinishedAt) }
         if let volumeName, !volumeName.isEmpty { out["volumeName"] = volumeName }
         return out

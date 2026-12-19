@@ -64,8 +64,9 @@ struct DownloadAttemptFailure: Error {
 //    check in `processNext` and by a 60 s maintenance tick while work is
 //    pending or the disk is low), so a low-disk hold lifts by itself and the
 //    floor is also enforced while a download runs.
-//  • A missing ffprobe never fails or stalls a download: the file is then
-//    validated structurally and marked ready.
+//  • A missing, crashing or hanging ffprobe never fails or stalls a download:
+//    the file is then validated structurally and marked ready. Only ffprobe's
+//    clear "this file is bad" answer rejects a file (ENG-2).
 //  • An offline Mac is a systemic `.environment` failure, like a full disk:
 //    the video stays queued with its attempt budget untouched and the breaker
 //    holds the queue until a probe gets through (CG-12). The hold is bounded
@@ -125,6 +126,11 @@ final class DownloadService {
     /// they restart, so Wi-Fi is back (SC-2). Tests use 0.
     @ObservationIgnored
     var wakeSettleDelay: TimeInterval = 15
+    /// How long one ffprobe may take (validation and adoption). A slow disk
+    /// (a spun-down USB drive, a NAS) needs far more than a few seconds; a
+    /// timeout is no verdict on the file (ENG-2).
+    @ObservationIgnored
+    var ffprobeTimeout: TimeInterval = 60
 
     // MARK: Test seams
 
@@ -160,6 +166,7 @@ final class DownloadService {
     private var loggedFolderUnavailable = false
     private var loggedLibraryUnhealthy = false
     private var loggedMissingFfprobe = false
+    private var loggedBrokenFfprobe = false
     /// True from a wake until `wakeSettleDelay` has passed: nothing restarts.
     private var wakeSettling = false
     @ObservationIgnored private var breakerWakeTask: Task<Void, Never>?
@@ -334,6 +341,8 @@ final class DownloadService {
         maintenanceTask?.cancel(); maintenanceTask = nil
         wakeSettleTask?.cancel(); wakeSettleTask = nil
         helperGuard.setBlocked(true)
+        // No sync/banner/thumbnail helper may start while the app is quitting.
+        appState.launchLatch.setBlocked(true)
         let live = appState.downloadQueue.filter { $0.isLive }
         for item in live { item.requestStop(.suspend(reason: "quit")) }
         // Every tree (the items', the adoption probes', the class-B helpers')
@@ -1042,12 +1051,18 @@ final class DownloadService {
                 // The machine is at fault (disk full, volume gone, tool
                 // missing, no internet), not the video: it stays queued, the
                 // breaker holds the queue.
+                var wasProbe = false
+                if case .halfOpen(probeInFlight: true) = breaker.state { wasProbe = true }
                 breaker.recordFailure(.environment, now: now)
                 item.state = .waiting
                 guard appState?.library.persistDownloadQueued(id: ctx.videoId, keepProgress: true) == true else {
                     item.state = .cancelled
                     return true
                 }
+                // The probe failed: this video goes to the back of the line, so
+                // one video can never own every probe and starve the rest. It
+                // is not charged and not parked; the order is otherwise kept.
+                if wasProbe { rotateBehindWaiting(item) }
                 scheduleBreakerWake()
                 eventHandler?(.paused(ctx.videoId))
                 return false
@@ -1073,6 +1088,18 @@ final class DownloadService {
         }
         eventHandler?(.error(ctx.videoId, failure.message))
         return false
+    }
+
+    /// Moves `item` behind every other waiting item (ENG-1). No-op when it is
+    /// already the last one waiting.
+    private func rotateBehindWaiting(_ item: DownloadQueueItem) {
+        guard let appState = appState,
+              let index = appState.downloadQueue.firstIndex(where: { $0 === item }),
+              appState.downloadQueue[(index + 1)...].contains(where: { $0.state == .waiting }) else { return }
+        var queue = appState.downloadQueue
+        queue.remove(at: index)
+        queue.append(item)
+        appState.downloadQueue = queue
     }
 
     /// Which attempt budget a failure draws on (LM-10).
@@ -1266,10 +1293,15 @@ final class DownloadService {
             try FileManager.default.createDirectory(atPath: ctx.videosDir, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(atPath: ctx.thumbsDir, withIntermediateDirectories: true)
         } catch {
-            let text = error.localizedDescription
+            // A folder that cannot be created (a file in its place, a root-
+            // owned parent, a restored backup with the wrong owner) is this
+            // channel's problem, never the machine's: the vanished-root guard
+            // above covers the machine. Path-specific, so it is charged to
+            // the video and parks it, instead of holding the whole queue
+            // behind it (ENG-1; FileManager's wording is not yt-dlp's).
             throw DownloadAttemptFailure(
-                kind: .environment, message: "Cannot create the channel folder: \(text)",
-                systemic: DownloadFailureClassifier.isSystemicEnvironment(errorLines: [text]))
+                kind: .environment, message: "Cannot create the channel folder: \(error.localizedDescription)",
+                systemic: false)
         }
 
         var verdict: MediaValidator.Verdict?
@@ -1281,9 +1313,8 @@ final class DownloadService {
         // extraction (bot-check exposure; a removed video would park here).
         if let size = Self.fileSize(atPath: outputPath), size >= MediaValidator.absoluteMinimumBytes {
             item.phase = .finalizing
-            let known = appState.videoById(ctx.videoId)?.durationSeconds ?? 0
             let early = try await validateIfConclusive(path: outputPath, item: item,
-                                                   expectedDuration: known > 0 ? known : nil, mode: mode)
+                                                   expectedDuration: expectedDurationToEnforce(ctx.videoId), mode: mode)
             try checkpoint(item)
             if let early, early.isValid {
                 AppLogger.info("Finished file already on disk, skipping yt-dlp: \(item.videoTitle)")
@@ -1304,17 +1335,15 @@ final class DownloadService {
             checked = verdict
         } else {
             try checkpoint(item)   // before ffprobe
-            let current = appState.videoById(ctx.videoId) ?? video
             checked = try await validate(
-                path: outputPath, item: item,
-                expectedDuration: current.durationSeconds > 0 ? current.durationSeconds : nil,
-                mode: mode)
+                path: outputPath, item: item, expectedDuration: expectedDurationToEnforce(ctx.videoId), mode: mode)
         }
         try checkpoint(item)
         let duration: Double
         switch checked {
         case .ok(let probed):
-            duration = probed
+            // No probed length (structural check): keep the one already known.
+            duration = probed > 0 ? probed : (appState.videoById(ctx.videoId)?.durationSeconds ?? 0)
         case .rejected:
             removeRejectedFile(at: outputPath, ctx: ctx)
             throw DownloadAttemptFailure(kind: .corrupt, message: checked.failureMessage ?? "Downloaded file failed validation")
@@ -1326,19 +1355,22 @@ final class DownloadService {
         // Move it to thumbnailPath so the UI can find it via the standard path.
         // YouTube serves WebP; --convert-thumbnails jpg converts it, but we
         // check both extensions in case ffmpeg wasn't available for conversion.
+        // After a remux or in audio mode yt-dlp names its thumbnail after the
+        // OUTPUT file instead (`x.mp4.jpg`): those are the second choice, and
+        // the only one an audio-only file can ever have (FS-2).
         let videoBase = (outputPath as NSString).deletingPathExtension
         let ytThumbCandidates = [videoBase + ".jpg", videoBase + ".webp", videoBase + ".png"]
-        for src in ytThumbCandidates where FileManager.default.fileExists(atPath: src) {
+        let remuxThumbCandidates = [".jpg", ".webp", ".png"].map { outputPath + $0 }
+        for src in ytThumbCandidates + remuxThumbCandidates where FileManager.default.fileExists(atPath: src) {
             try? FileManager.default.removeItem(atPath: ctx.thumbnailPath) // clear any old thumbnail
             try? FileManager.default.moveItem(atPath: src, toPath: ctx.thumbnailPath)
             AppLogger.info("Thumbnail moved from yt-dlp for \(ctx.youtubeVideoId)")
             break
         }
-        // Remove any leftover sibling thumbnails so the videos folder only
-        // holds videos. A failed thumbnail conversion leaves the original as
-        // `<video>.mp4.webp` (LM-4), which is not a thumbnail candidate.
-        let strayThumbnails = ytThumbCandidates + [".jpg", ".webp", ".png"].map { outputPath + $0 }
-        for src in strayThumbnails where FileManager.default.fileExists(atPath: src) {
+        // Remove whatever is left so the videos folder only holds videos. A
+        // failed thumbnail conversion leaves the original as `<video>.mp4.webp`
+        // (LM-4), which is only a candidate when nothing better was there.
+        for src in ytThumbCandidates + remuxThumbCandidates where FileManager.default.fileExists(atPath: src) {
             try? FileManager.default.removeItem(atPath: src)
         }
         // Fall back to ffmpeg frame extraction only if yt-dlp didn't produce a
@@ -1478,9 +1510,8 @@ final class DownloadService {
             // A complete file at the final path beats the exit code (LM-4).
             if rootStillThere, !(failure.kind == .environment && failure.systemic),
                let size = Self.fileSize(atPath: outputPath), size >= MediaValidator.absoluteMinimumBytes {
-                let known = appState.videoById(ctx.videoId)?.durationSeconds ?? 0
                 let rescued = try await validateIfConclusive(path: outputPath, item: item,
-                                                         expectedDuration: known > 0 ? known : nil, mode: mode)
+                                                         expectedDuration: expectedDurationToEnforce(ctx.videoId), mode: mode)
                 try checkpoint(item)
                 if let rescued, rescued.isValid {
                     AppLogger.info("yt-dlp exited \(exitCode) but the file is complete (\(lines.last ?? "no error text")): \(item.videoTitle)")
@@ -1537,26 +1568,42 @@ final class DownloadService {
 
     // MARK: - Validation
 
+    /// The length the sync recorded, as a guide for the FIRST check of a video
+    /// only. A creator can trim a video after it was listed, so once an
+    /// earlier attempt already found the file shorter than listed (a corrupt
+    /// rejection, still on record) the file is judged without it: one extra
+    /// download, not five, and the probed length replaces the stale one
+    /// (ENG-3). Every other check still applies.
+    private func expectedDurationToEnforce(_ videoId: UUID) -> Double? {
+        guard let video = appState?.videoById(videoId), video.durationSeconds > 0 else { return nil }
+        if video.attemptCount >= 1,
+           lastFailureKind[videoId] == .corrupt || video.downloadErrorKind == DownloadFailureKind.corrupt.rawValue {
+            AppLogger.info("Not enforcing the listed length for \(video.title): an earlier attempt already found a shorter file")
+            return nil
+        }
+        return video.durationSeconds
+    }
+
     /// ffprobe + `MediaValidator` for the item's file. Killable through the
     /// item's registry. A probe that was killed on purpose is a stop, never a
-    /// verdict; a timeout is not evidence of a bad file. A MISSING ffprobe
-    /// never fails the download either: the file is judged structurally (size
-    /// and container header), a warning is logged, and the video becomes ready
-    /// as it did in 1.0.37 (SC-8/UP-2).
+    /// verdict. Only a CLEAR answer from ffprobe rejects the file (it ran and
+    /// called the file bad). A missing, crashing, hanging or confused ffprobe
+    /// says nothing about the file: it is judged structurally (size and
+    /// container header), a warning is logged once, and the video becomes
+    /// ready as it did in 1.0.37 (SC-8/UP-2, ENG-2).
     private func validate(path: String, item: DownloadQueueItem, expectedDuration: Double?,
                           mode: ValidationMode) async throws -> MediaValidator.Verdict {
         do {
             let output = try await ShellRunner.run(
                 findFfprobe(), args: MediaValidator.ffprobeArguments(for: path),
-                timeout: 15, registry: item.processes, shouldLaunch: item.launchGuard.mayLaunch)
-            return MediaValidator.evaluate(ffprobeOutput: Data(output.utf8), expectedDuration: expectedDuration, mode: mode)
-        } catch ShellError.nonZeroExit {
-            // ffprobe could not read the file: that IS a rejection.
-            return MediaValidator.evaluate(ffprobeOutput: nil, expectedDuration: expectedDuration, mode: mode)
+                timeout: ffprobeTimeout, registry: item.processes, shouldLaunch: item.launchGuard.mayLaunch)
+            return verdict(ofProbeOutput: output, path: path, expectedDuration: expectedDuration, mode: mode)
+        } catch ShellError.nonZeroExit(let status, let output) {
+            return verdict(afterProbeFailure: status, output: output, path: path, expectedDuration: expectedDuration)
         } catch ShellError.launchFailed {
-            return structuralVerdict(path: path, expectedDuration: expectedDuration)
+            return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: nil)
         } catch ShellError.timedOut {
-            throw DownloadAttemptFailure(kind: .transient, message: "Could not verify the downloaded file (ffprobe timed out).")
+            return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: "it timed out")
         } catch {
             // Killed (cancelled) or any other interruption: if a stop was
             // requested this throws it; otherwise it is inconclusive and the
@@ -1566,9 +1613,28 @@ final class DownloadService {
         }
     }
 
+    /// ffprobe exited 0: its JSON is the answer. Output that is not usable
+    /// JSON means ffprobe is misbehaving (a wrapper, a shim), not the file.
+    private func verdict(ofProbeOutput output: String, path: String, expectedDuration: Double?,
+                         mode: ValidationMode) -> MediaValidator.Verdict {
+        let data = Data(output.utf8)
+        guard (try? MediaProbe.parse(ffprobeJSON: data)) != nil else {
+            return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: "it printed no usable answer")
+        }
+        return MediaValidator.evaluate(ffprobeOutput: data, expectedDuration: expectedDuration, mode: mode)
+    }
+
+    /// ffprobe exited non-zero (a signal death included): a rejection only
+    /// when it clearly called the file bad, otherwise the tool is at fault.
+    private func verdict(afterProbeFailure status: Int32, output: String, path: String,
+                         expectedDuration: Double?) -> MediaValidator.Verdict {
+        if let rejected = MediaValidator.ffprobeFailureVerdict(exitStatus: status, output: output) { return rejected }
+        return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: "it exited with status \(status)")
+    }
+
     /// `validate` for callers that can live without a verdict (a file found
-    /// before spawning, a file left by a failed exit): nil when ffprobe was
-    /// inconclusive (timeout, interruption). A stop request still throws.
+    /// before spawning, a file left by a failed exit): nil when the check was
+    /// interrupted. A stop request still throws.
     private func validateIfConclusive(path: String, item: DownloadQueueItem, expectedDuration: Double?,
                                       mode: ValidationMode) async throws -> MediaValidator.Verdict? {
         do {
@@ -1580,28 +1646,38 @@ final class DownloadService {
         }
     }
 
-    /// ffprobe for adoption (not tied to an item). nil = inconclusive. Runs at
-    /// background QoS through the service registry, so the player opening
-    /// kills it and a stop that already happened prevents the launch.
+    /// ffprobe for adoption (not tied to an item). nil = inconclusive (killed
+    /// on purpose). Runs at background QoS through the service registry, so the
+    /// player opening kills it and a stop that already happened prevents the
+    /// launch. A missing, crashing or slow ffprobe falls back to the structural
+    /// check exactly as `validate` does.
     private func probe(path: String, registry: ProcessRegistry, expectedDuration: Double?,
                        mode: ValidationMode) async -> MediaValidator.Verdict? {
         do {
             let output = try await ShellRunner.run(
                 findFfprobe(), args: MediaValidator.ffprobeArguments(for: path),
-                timeout: 15, registry: registry, background: true, shouldLaunch: helperGuard.mayLaunch)
-            return MediaValidator.evaluate(ffprobeOutput: Data(output.utf8), expectedDuration: expectedDuration, mode: mode)
-        } catch ShellError.nonZeroExit {
-            return MediaValidator.evaluate(ffprobeOutput: nil, expectedDuration: expectedDuration, mode: mode)
+                timeout: ffprobeTimeout, registry: registry, background: true, shouldLaunch: helperGuard.mayLaunch)
+            return verdict(ofProbeOutput: output, path: path, expectedDuration: expectedDuration, mode: mode)
+        } catch ShellError.nonZeroExit(let status, let output) {
+            return verdict(afterProbeFailure: status, output: output, path: path, expectedDuration: expectedDuration)
         } catch ShellError.launchFailed {
-            return structuralVerdict(path: path, expectedDuration: expectedDuration)
+            return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: nil)
+        } catch ShellError.timedOut {
+            return structuralVerdict(path: path, expectedDuration: expectedDuration, reason: "it timed out")
         } catch {
             return nil
         }
     }
 
     /// The no-ffprobe verdict: size + container header of the file itself.
-    private func structuralVerdict(path: String, expectedDuration: Double?) -> MediaValidator.Verdict {
-        if !loggedMissingFfprobe {
+    /// `reason` nil = ffprobe is not installed; otherwise why it gave no answer.
+    private func structuralVerdict(path: String, expectedDuration: Double?, reason: String?) -> MediaValidator.Verdict {
+        if let reason {
+            if !loggedBrokenFfprobe {
+                loggedBrokenFfprobe = true
+                AppLogger.error("ffprobe could not judge a download (\(reason)): such files are checked by size and file header only. If this keeps happening, reinstall ffmpeg (brew reinstall ffmpeg).")
+            }
+        } else if !loggedMissingFfprobe {
             loggedMissingFfprobe = true
             AppLogger.error("ffprobe is not installed: downloads are checked by size and file header only. Install ffmpeg with ffprobe (brew install ffmpeg) for full validation.")
         }

@@ -197,9 +197,10 @@ final class LibraryMaintenanceService {
     /// settings; tests point these at a temp database and a capture.
     var databaseProvider: () -> DatabaseService = { DatabaseService.shared }
     var settingsSaver: (AppSettings) -> Void = { SettingsService.save($0) }
-    /// Test seam for the thumbnail loop: (video path, thumbnail path). nil
-    /// means the real ffmpeg frame grab (`ThumbnailService.extract`).
-    var thumbnailExtractor: (@Sendable (String, String) async throws -> Void)?
+    /// Test seam for the thumbnail loop: (video path, thumbnail path, the
+    /// launch check `ThumbnailService.extract` gets). nil means the real ffmpeg
+    /// frame grab (`ThumbnailService.extract`).
+    var thumbnailExtractor: (@Sendable (String, String, @Sendable () -> Bool) async throws -> Void)?
 
     init(appState: AppState? = nil) {
         self.appState = appState
@@ -461,10 +462,14 @@ final class LibraryMaintenanceService {
                 try? FileManager.default.createDirectory(atPath: thumbsDir, withIntermediateDirectories: true)
                 let dest = ThumbnailService.thumbnailPath(for: v, channel: channel, rootFolder: root)
                 do {
+                    // The launch latch is the last word before ffmpeg starts: a
+                    // video that opened since the check above refuses it (PS-1).
+                    let mayLaunch = appState.launchLatch.mayLaunch
                     if let extractor = self.thumbnailExtractor {
-                        try await extractor(v.localFilePath, dest)
+                        try await extractor(v.localFilePath, dest, mayLaunch)
                     } else {
-                        try await ThumbnailService.extract(videoPath: v.localFilePath, outputPath: dest)
+                        try await ThumbnailService.extract(videoPath: v.localFilePath, outputPath: dest,
+                                                           shouldLaunch: mayLaunch)
                     }
                 } catch ShellError.cancelled {
                     // ffmpeg was stopped on purpose (the player opened and the
@@ -527,6 +532,13 @@ final class LibraryMaintenanceService {
         var errors: [String] = []
     }
 
+    /// Lower-cased file names (last path component) of the files the other
+    /// videos of a channel point at, whatever their state.
+    private nonisolated static func referencedFileNames(of videos: [Video], except id: UUID) -> Set<String> {
+        Set(videos.filter { $0.id != id && !$0.localFilePath.isEmpty }
+            .map { ($0.localFilePath as NSString).lastPathComponent.lowercased() })
+    }
+
     private nonisolated static func scanFilesystem(
         root: String,
         knownRoots: [String],
@@ -581,8 +593,16 @@ final class LibraryMaintenanceService {
                     let dir = channel.videosPath(rootFolder: root)
                     let uuid8 = OutputNaming.uuid8(of: video.id)
                     if let names = try? fm.contentsOfDirectory(atPath: dir) {
-                        let candidates = names
-                            .filter { OutputNaming.isFinalFile(fileName: $0, uuid8: uuid8, extensions: libraryVideoExtensions) }
+                        // uuid8 is only 32 bits: a file with another video's id, or
+                        // one another video of the channel already points at, is
+                        // that video's, never this one's (LM-6).
+                        let finals = names.filter {
+                            OutputNaming.isFinalFile(fileName: $0, uuid8: uuid8, extensions: libraryVideoExtensions,
+                                                     youtubeId: video.youtubeVideoId)
+                        }
+                        let othersFiles = finals.isEmpty ? Set<String>() : referencedFileNames(of: videos, except: video.id)
+                        let candidates = finals
+                            .filter { !othersFiles.contains($0.lowercased()) }
                             .map { name -> (name: String, size: Int64) in
                                 let full = (dir as NSString).appendingPathComponent(name)
                                 let size = ((try? fm.attributesOfItem(atPath: full))?[.size] as? NSNumber)?.int64Value ?? 0
@@ -1358,6 +1378,7 @@ final class LibraryMaintenanceService {
         }
         let storedPaths = [video.localFilePath, video.thumbnailPath].filter { !$0.isEmpty }
         let uuid8 = OutputNaming.uuid8(of: video.id)
+        let youtubeId = video.youtubeVideoId
         let leftoverDirs: [String] = {
             guard let channel else { return [] }
             return Self.uniqueRoots(roots).flatMap { [channel.videosPath(rootFolder: $0), channel.thumbnailsPath(rootFolder: $0)] }
@@ -1373,7 +1394,7 @@ final class LibraryMaintenanceService {
             }
             for dir in leftoverDirs {
                 guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-                for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: uuid8) {
+                for name in names where OutputNaming.belongsToVideo(fileName: name, uuid8: uuid8, youtubeId: youtubeId) {
                     let full = (dir as NSString).appendingPathComponent(name)
                     guard LibraryPaths.isSafeToDelete(path: full, roots: roots) else { continue }
                     Self.remove(full)

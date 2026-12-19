@@ -166,7 +166,9 @@ func runP1bProcessControlTests() async {
         ShellRunner.stream("/bin/sh", args: ["-c", "echo $$ > '\(pidFile)'; sleep 30"], registry: r,
                            shouldLaunch: { r.terminateAll(grace: 1); return true },
                            onLine: { _ in }, onCompletion: { code2.value = $0 })
-        let done = await P1bWaitFor(timeout: 5) { code2.value != nil }
+        // 20 s: on swift-corelibs a pipe EOF can be missed, and then stream's completion
+        // only arrives at ShellRunner's 15 s safety net (loaded boxes, DS-3).
+        let done = await P1bWaitFor(timeout: 20) { code2.value != nil }
         check(done != nil, "the process started inside the window was killed (completion fired)")
         check((code2.value ?? 0) != 0, "non-zero exit")
         if let pid = P1bReadPid(pidFile) { check(!P1bAlive(pid), "dead") }
@@ -334,7 +336,9 @@ func runP1bProcessControlTests() async {
             let up2 = await P1bWaitFor(timeout: 5) { ProcessRegistry.maintenance.count == 1 && P1bReadPid(pidFile) != nil }
             check(up2 != nil, "streaming lister registered")
             ProcessRegistry.maintenance.terminateAll(grace: 1)
-            let done = await P1bWaitFor(timeout: 5) { result.value != "pending" }
+            // 20 s, not 5: the completion can arrive only at ShellRunner.stream's 15 s
+            // missed-EOF safety net when the box is loaded (swift-corelibs, DS-3).
+            let done = await P1bWaitFor(timeout: 20) { result.value != "pending" }
             check(done != nil, "completion fired")
             checkEqual(result.value, "cancelled")
 
@@ -348,7 +352,7 @@ func runP1bProcessControlTests() async {
                     if case .failure(let e) = res, case ChannelResolverError.fetchFailed(3) = e { result2.value = "fetchFailed" }
                     else { result2.value = "other" }
                 })
-            _ = await P1bWaitFor(timeout: 5) { result2.value != "pending" }
+            _ = await P1bWaitFor(timeout: 20) { result2.value != "pending" }   // same safety net as above
             checkEqual(result2.value, "fetchFailed", "a real failure keeps its own error")
         }
     }

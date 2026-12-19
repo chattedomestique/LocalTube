@@ -56,7 +56,9 @@ enum ShellError: Error, LocalizedError {
 //     the stragglers after a grace period on a background queue. The caller
 //     (often the main thread, AC-1) is blocked for one `ps` run, not several.
 //     `ps` rather than libproc so the same code runs (and is tested) on Linux
-//     and macOS.
+//     and macOS. If that one snapshot is missed (`ps` slow under load) the
+//     roots are still SIGTERMed at once and the helpers are looked for again
+//     in the background (`signalWithoutTable`, PS-2).
 //   • SIGSTOP/SIGCONT "pause" was rejected on purpose (D2): yt-dlp has no
 //     SIGTERM handler and a stopped process cannot act on a pending SIGTERM,
 //     so a quit while stopped leaves orphans; the stopped sockets die
@@ -399,14 +401,24 @@ enum ShellRunner {
     /// survivor follows `grace` seconds later on a background queue. The caller
     /// blocks for one `/bin/ps` run (hard-capped), nothing else.
     ///
-    /// If `ps` is unavailable or too slow the roots are still signalled; their
-    /// helpers then only die with them (or by their own exit).
+    /// If `ps` is unavailable or too slow (PS-2) the roots are SIGTERMed at once
+    /// anyway and their helpers are looked for again in the background; see
+    /// `signalWithoutTable`.
     @discardableResult
     static func terminateTrees(roots: [Process], grace: TimeInterval = 2) -> Int {
         let live = uniqueRunning(roots)
         guard !live.isEmpty else { return 0 }
         let rootPids = live.map { $0.processIdentifier }
-        let tree = descendantsOfAll(rootPids)
+        guard let tree = descendantsOfAll(rootPids) else {
+            let blind = signalWithoutTable(live)
+            scheduleKill(survivorsOf: [], roots: blind.targets, groups: blind.groups, after: grace)
+            DispatchQueue.global(qos: .utility).async {
+                let found = recoverHelpers(blind)
+                for pid in found.reversed() { kill(pid, SIGTERM) }
+                scheduleKill(survivorsOf: found, roots: [], after: grace)
+            }
+            return rootPids.count
+        }
         for process in live where process.isRunning { process.terminate() }
         for child in tree.reversed() { kill(child, SIGTERM) }
         scheduleKill(
@@ -418,10 +430,11 @@ enum ShellRunner {
     }
 
     /// Same as `terminateTree(_:)` for a pid we do not own a `Process` for
-    /// (orphans found by the launch reaper). Non-blocking.
+    /// (orphans found by the launch reaper). Non-blocking apart from the
+    /// snapshot (one longer retry when `ps` was slow).
     static func terminateTree(pid: pid_t, grace: TimeInterval = 2) {
         guard pid > 1, isProcessAlive(pid) else { return }
-        let tree = descendants(of: pid)
+        let tree = descendantsRetrying(of: pid)
         for child in tree.reversed() { kill(child, SIGTERM) }
         kill(pid, SIGTERM)
         scheduleKill(survivorsOf: tree, roots: [KillTarget(pid: pid, process: nil)], after: grace)
@@ -433,7 +446,7 @@ enum ShellRunner {
     @discardableResult
     static func terminateTreeAndWait(pid: pid_t, timeout: TimeInterval = 2) -> Int {
         guard pid > 1, isProcessAlive(pid) else { return 0 }
-        let all = descendants(of: pid) + [pid]
+        let all = descendantsRetrying(of: pid) + [pid]
         for p in all.reversed() { kill(p, SIGTERM) }
         waitUntilDead(all, timeout: timeout)
         killSurvivors(all)
@@ -450,9 +463,19 @@ enum ShellRunner {
         let live = uniqueRunning(roots)
         guard !live.isEmpty else { return 0 }
         let rootPids = live.map { $0.processIdentifier }
-        let tree = descendantsOfAll(rootPids)
-        for process in live where process.isRunning { process.terminate() }
-        for child in tree.reversed() { kill(child, SIGTERM) }
+        let tree: [pid_t]
+        var groups: [pid_t] = []
+        if let known = descendantsOfAll(rootPids) {
+            tree = known
+            for process in live where process.isRunning { process.terminate() }
+            for child in tree.reversed() { kill(child, SIGTERM) }
+        } else {
+            // No table: roots first, then one more look (blocking is fine here).
+            let blind = signalWithoutTable(live)
+            groups = blind.groups
+            tree = recoverHelpers(blind)
+            for child in tree.reversed() { kill(child, SIGTERM) }
+        }
 
         // A root counts as gone as soon as EITHER Foundation or the kernel
         // (zombie-aware) says so; Process.isRunning can lag on Linux.
@@ -466,6 +489,7 @@ enum ShellRunner {
         for (index, process) in live.enumerated() where process.isRunning && isProcessAlive(rootPids[index]) {
             kill(rootPids[index], SIGKILL)
         }
+        for group in groups where killpg(group, 0) == 0 { killpg(group, SIGKILL) }
         // SIGKILL cannot be ignored; just let the kernel finish tearing down.
         let settle = Date().addingTimeInterval(0.3)
         while anyAlive() && Date() < settle { Thread.sleep(forTimeInterval: 0.02) }
@@ -503,11 +527,12 @@ enum ShellRunner {
     }
 
     /// Descendants of every pid in `roots` from ONE snapshot, de-duplicated,
-    /// roots excluded. Empty when the snapshot is unavailable.
-    private static func descendantsOfAll(_ roots: [pid_t]) -> [pid_t] {
+    /// roots excluded. nil when the snapshot is unavailable: the caller then
+    /// takes the no-table path (`signalWithoutTable`).
+    private static func descendantsOfAll(_ roots: [pid_t]) -> [pid_t]? {
         guard let table = processTableSnapshot() else {
-            AppLogger.error("ShellRunner: process table unavailable — helpers of \(roots.count) process(es) are not signalled")
-            return []
+            AppLogger.error("ShellRunner: process table unavailable for \(roots.count) process(es) — signalling the roots, then looking again")
+            return nil
         }
         var seen = Set(roots)
         var tree: [pid_t] = []
@@ -515,6 +540,13 @@ enum ShellRunner {
             for pid in descendants(of: root, in: table) where seen.insert(pid).inserted { tree.append(pid) }
         }
         return tree
+    }
+
+    /// `descendants(of:)` for callers that have signalled nothing yet and may
+    /// block (launch reaper): a slow `ps` gets one more try with a longer cap.
+    private static func descendantsRetrying(of pid: pid_t) -> [pid_t] {
+        guard let table = processTableSnapshot() ?? processTableSnapshot(timeout: 1) else { return [] }
+        return descendants(of: pid, in: table)
     }
 
     private static func uniqueRunning(_ processes: [Process]) -> [Process] {
@@ -600,6 +632,7 @@ enum ShellRunner {
     private static func scheduleKill(
         survivorsOf tree: [pid_t],
         roots: [KillTarget],
+        groups: [pid_t] = [],
         after grace: TimeInterval
     ) {
         // Only pids from the pre-signal snapshot are ever escalated: a pid that
@@ -607,7 +640,111 @@ enum ShellRunner {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, grace)) {
             for pid in tree where isProcessAlive(pid) { kill(pid, SIGKILL) }
             for root in roots where root.isLive { kill(root.pid, SIGKILL) }
+            // A group id is not reused while the group has a member, and the
+            // grace period is seconds, not a pid wrap-around.
+            for group in groups where killpg(group, 0) == 0 { killpg(group, SIGKILL) }
         }
+    }
+
+    // MARK: Without a process table (PS-2)
+
+    /// What a kill without a snapshot remembers about its roots, read BEFORE
+    /// any signal: once a root dies its helpers reparent to PID 1 and the
+    /// ppid chain no longer leads to it.
+    private struct BlindKill: @unchecked Sendable {
+        let targets: [KillTarget]
+        /// Roots that lead their own process group (pgid == pid): the group is
+        /// the root plus everything it spawned, reparented or not. Foundation on
+        /// Linux starts every child in a group of its own; where it does not
+        /// (the child shares our group) nothing is listed and no group is ever
+        /// signalled.
+        let groups: [pid_t]
+        /// File stems named by the roots' arguments (see `fileStemHints`).
+        let hints: [String]
+    }
+
+    /// SIGTERMs the roots (and their own process groups) right away — the AC-1
+    /// latency never waits for `ps` — and returns what `recoverHelpers` needs.
+    private static func signalWithoutTable(_ live: [Process]) -> BlindKill {
+        let pids = live.map { $0.processIdentifier }
+        let groups = pids.filter { $0 > 1 && getpgid($0) == $0 && $0 != getpgrp() }
+        let hints = live.flatMap { fileStemHints(arguments: $0.arguments ?? []) }
+        for process in live where process.isRunning { process.terminate() }
+        for group in groups { killpg(group, SIGTERM) }
+        return BlindKill(
+            targets: zip(live, pids).map { KillTarget(pid: $1, process: $0) },
+            groups: groups,
+            hints: hints
+        )
+    }
+
+    /// One more snapshot (1 s cap, with command lines) after a missed one, and
+    /// the helpers it attributes to `blind`'s roots. Blocks up to that cap, so
+    /// callers run it off the AC-1 path. Returns pids parents-first.
+    private static func recoverHelpers(_ blind: BlindKill) -> [pid_t] {
+        // Judged BEFORE the snapshot: a root alive now but dead a moment later
+        // still shows as its helpers' parent in that snapshot.
+        let liveRoots = blind.targets.filter { $0.isLive }.map { $0.pid }
+        snapshotCounter.update { $0 += 1 }
+        guard let text = psText(timeout: 1, withCommands: true) else {
+            AppLogger.error("ShellRunner: process table still unavailable — helpers outside the roots' process groups are left to the launch sweep")
+            return []
+        }
+        return attributeHelpers(
+            entries: LegacyOrphanSweep.parse(psOutput: text),
+            liveRoots: liveRoots,
+            hints: blind.hints
+        )
+    }
+
+    /// Pure core of `recoverHelpers`. A helper belongs to the roots when
+    ///   * its ppid chain leads to a root that is still alive, or
+    ///   * its parent is gone (`orphanParents`, launchd), it is one of our
+    ///     download tools (`OrphanDecision.isDownloadTool`) and its command line
+    ///     names one of the `hints` (a reparented ffmpeg merge still names the
+    ///     file it writes); its own children follow it.
+    /// Roots, `ownPid` and anything already listed are excluded.
+    static func attributeHelpers(
+        entries: [ProcessListEntry],
+        liveRoots: [pid_t],
+        hints: [String],
+        orphanParents: Set<pid_t> = [1],
+        ownPid: pid_t = getpid()
+    ) -> [pid_t] {
+        var children: [pid_t: [pid_t]] = [:]
+        for entry in entries { children[entry.ppid, default: []].append(entry.pid) }
+        var seen = Set(liveRoots)
+        seen.insert(ownPid)
+        var found: [pid_t] = []
+        func addTree(below root: pid_t) {
+            for pid in descendants(of: root, in: children) where seen.insert(pid).inserted { found.append(pid) }
+        }
+        for root in liveRoots { addTree(below: root) }
+        for entry in entries where entry.pid > 1 && orphanParents.contains(entry.ppid) && !seen.contains(entry.pid)
+            && OrphanDecision.isDownloadTool(executableName: LegacyOrphanSweep.executableName(ofCommand: entry.command))
+            && hints.contains(where: { entry.command.contains($0) }) {
+            seen.insert(entry.pid)
+            found.append(entry.pid)
+            addTree(below: entry.pid)
+        }
+        return found
+    }
+
+    /// `/a/b/<stem>.<ext>` arguments → `/a/b/<stem>.`: the yt-dlp `-o` path is
+    /// the prefix of every file its ffmpeg merge touches (`<stem>.f137.mp4`,
+    /// `<stem>.temp.mp4`). Stems under 8 characters are too common to name a
+    /// process; `%%` is the output template's escape for a literal `%`.
+    static func fileStemHints(arguments: [String]) -> [String] {
+        var hints: [String] = []
+        for argument in arguments where argument.hasPrefix("/") {
+            let path = argument.replacingOccurrences(of: "%%", with: "%")
+            guard let slash = path.lastIndex(of: "/"), let dot = path.lastIndex(of: "."), dot > slash else { continue }
+            let stem = path[path.index(after: slash)..<dot]
+            let ext = path[path.index(after: dot)...]
+            guard stem.count >= 8, (1...5).contains(ext.count), ext.allSatisfy({ $0.isLetter || $0.isNumber }) else { continue }
+            hints.append(String(path[...dot]))
+        }
+        return hints
     }
 
     private static func killSurvivors(_ pids: [pid_t]) {
@@ -629,14 +766,33 @@ enum ShellRunner {
     private static let snapshotCounter = AtomicValue<Int>(0)
 
     /// `ps -A -o pid=,ppid=` parsed into parent → children, or nil if `ps`
-    /// could not run (or took longer than the hard cap, 0.25 s). One direct
-    /// `/bin/ps` spawn: no `sh -c`, no exit-status wait.
-    static func processTableSnapshot() -> [pid_t: [pid_t]]? {
+    /// could not run (or took longer than the hard cap, 0.25 s by default). One
+    /// direct `/bin/ps` spawn: no `sh -c`, no exit-status wait.
+    static func processTableSnapshot(timeout: TimeInterval = 0.25) -> [pid_t: [pid_t]]? {
         snapshotCounter.update { $0 += 1 }
-        guard let ps = systemPS(),
-              let text = captureDirect(ps, arguments: ["-A", "-o", "pid=,ppid="], timeout: 0.25) else { return nil }
+        guard let text = psText(timeout: timeout, withCommands: false) else { return nil }
         let table = parseProcessTable(text)
         return table.isEmpty ? nil : table
+    }
+
+    /// Where the process table comes from: `ps` text (pid, ppid and, when asked,
+    /// the command), or nil when it could not be had within `timeout`.
+    typealias PSTextProvider = @Sendable (_ timeout: TimeInterval, _ withCommands: Bool) -> String?
+    private static let psTextOverride = AtomicValue<PSTextProvider?>(nil)
+
+    /// Test seam: replaces the source of every process-table read; nil restores `ps`.
+    static func setPSTextProvider(_ provider: PSTextProvider?) { psTextOverride.set(provider) }
+
+    /// The real source behind `setPSTextProvider`.
+    static func systemPSText(timeout: TimeInterval, withCommands: Bool) -> String? {
+        guard let ps = systemPS() else { return nil }
+        let arguments = withCommands ? ["-A", "-ww", "-o", "pid=,ppid=,command="] : ["-A", "-o", "pid=,ppid="]
+        return captureDirect(ps, arguments: arguments, timeout: timeout)
+    }
+
+    private static func psText(timeout: TimeInterval, withCommands: Bool) -> String? {
+        if let provider = psTextOverride.get() { return provider(timeout, withCommands) }
+        return systemPSText(timeout: timeout, withCommands: withCommands)
     }
 
     /// Path of `ps` (macOS: /bin/ps, most Linux: /bin/ps or /usr/bin/ps).

@@ -395,7 +395,7 @@ func runENG2LifecycleTests() async {
         for v in vids { try? FileManager.default.removeItem(atPath: v.thumbnailPath) }
         let log = fx.log
         // 1st succeeds, 2nd is stopped on purpose, 3rd would succeed.
-        state.maintenance.thumbnailExtractor = { _, dest in
+        state.maintenance.thumbnailExtractor = { _, dest, _ in
             log.add(dest)
             if log.items.count == 2 { throw ShellError.cancelled }
             eng2Write(dest, 300)
@@ -410,7 +410,7 @@ func runENG2LifecycleTests() async {
         checkEqual(withThumb.count, 1, "only the first thumbnail was produced")
 
         // Back to idle: the deferred items (the interrupted one + the third) run now.
-        state.maintenance.thumbnailExtractor = { _, dest in
+        state.maintenance.thumbnailExtractor = { _, dest, _ in
             log.add(dest)
             eng2Write(dest, 300)
         }
@@ -427,7 +427,7 @@ func runENG2LifecycleTests() async {
         // A real failure of one item does not stop the others and is not deferred.
         for v in vids { try? FileManager.default.removeItem(atPath: ThumbnailService.thumbnailPath(for: v, channel: ch, rootFolder: fx.root)) }
         let log2 = ENG2Log()
-        state.maintenance.thumbnailExtractor = { _, dest in
+        state.maintenance.thumbnailExtractor = { _, dest, _ in
             log2.add(dest)
             if log2.items.count == 1 { throw ShellError.nonZeroExit(1, "bad frame") }
             eng2Write(dest, 300)

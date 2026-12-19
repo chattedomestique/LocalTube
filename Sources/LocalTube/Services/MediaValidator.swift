@@ -11,8 +11,9 @@ import Foundation
 // there is no tail-decode pass and no tight duration tolerance, and a valid
 // 1-second clip is a video (LM-7). The engine runs ffprobe (see
 // `ffprobeArguments(for:)`) and feeds the output in. When ffprobe is not
-// installed at all the engine falls back to `structuralVerdict`: size and
-// container header only (SC-8/UP-2), exactly as lenient as 1.0.37 was.
+// installed, crashes, or hangs, the engine falls back to `structuralVerdict`:
+// size and container header only (SC-8/UP-2, ENG-2), exactly as lenient as
+// 1.0.37 was. Only ffprobe's clear "this file is bad" answer rejects a file.
 
 /// What the file is expected to contain.
 enum ValidationMode: Sendable, Equatable {
@@ -191,12 +192,13 @@ enum MediaValidator {
         }
     }
 
-    /// The verdict when ffprobe cannot be launched at all (not installed): a
-    /// file is accepted when it is non-trivially sized and starts like an MP4
-    /// (`ftyp` box at bytes 4-8) or a WebM/Matroska file (EBML `1A 45 DF A3`).
+    /// The verdict when ffprobe cannot give an answer (not installed, crashed,
+    /// timed out: `ffprobeFailureVerdict` is nil). A file is accepted when it
+    /// is non-trivially sized and starts like an MP4 (`ftyp` box at bytes 4-8)
+    /// or a WebM/Matroska file (EBML `1A 45 DF A3`).
     /// Nothing can be said about duration, so the expected one (or 0, as
-    /// 1.0.37 stored) is carried. Never deletes anything: a missing tool is not
-    /// evidence of a bad file.
+    /// 1.0.37 stored) is carried. Never deletes anything: a missing or broken
+    /// tool is not evidence of a bad file.
     static func structuralVerdict(head: Data, fileSize: Int64, expectedDuration: Double?) -> Verdict {
         if fileSize < absoluteMinimumBytes { return .rejected(.tooSmall(bytes: fileSize)) }
         let b = [UInt8](head.prefix(12))
@@ -208,6 +210,37 @@ enum MediaValidator {
         let expected = expectedDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
         return .ok(duration: expected)
     }
+
+    /// What a FAILED ffprobe run (non-zero exit) says about the file, when it
+    /// says anything. A rejection (the file is deleted) only when ffprobe
+    /// clearly ran and called the file bad: exit status 1 with an
+    /// invalid-data / moov-missing style message. A crash (signal death),
+    /// 126/127/134, dyld or library-loading noise, an unknown message or
+    /// status are about the TOOL, not the file: nil, and the engine judges by
+    /// `structuralVerdict` instead (ENG-2). `output` is ffprobe's stderr (and
+    /// stdout).
+    static func ffprobeFailureVerdict(exitStatus: Int32, output: String) -> Verdict? {
+        guard exitStatus == 1 else { return nil }
+        let text = output.lowercased()
+        if ffprobeToolFailureMarkers.contains(where: { text.contains($0) }) { return nil }
+        guard ffprobeBadFileMarkers.contains(where: { text.contains($0) }) else { return nil }
+        let line = output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last(where: { l in ffprobeBadFileMarkers.contains { l.lowercased().contains($0) } }) ?? ""
+        let detail = line.components(separatedBy: ": ").last ?? line
+        return .rejected(.unreadable(detail: String(detail.prefix(120))))
+    }
+
+    /// ffprobe's own words for a file it read and found bad.
+    private static let ffprobeBadFileMarkers = [
+        "invalid data found", "moov atom not found", "error reading header", "partial file",
+    ]
+    /// Loader / crash noise: the tool is broken, whatever the file is.
+    private static let ffprobeToolFailureMarkers = [
+        "dyld", "library not loaded", "image not found", "symbol not found",
+        "error while loading shared libraries", "cannot open shared object file",
+        "segmentation fault", "illegal instruction", "abort trap", "bus error",
+    ]
 
     /// ffprobe's `format_name` lists the demuxer family, e.g.
     /// "mov,mp4,m4a,3gp,3g2,mj2". Accept anything in the ISO-BMFF family.

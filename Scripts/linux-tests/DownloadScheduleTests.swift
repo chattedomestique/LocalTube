@@ -224,11 +224,11 @@ private func trackerCases() {
 
     var tr = WatchingTracker()
     check(!tr.isWatching(at: t0), "never opened -> not watching")
-    checkEqual(tr.graceEnds(), nil)
+    checkEqual(tr.graceEnds(at: t0), nil)
     tr.playerOpened()
     check(tr.isWatching(at: t0), "immediate on open")
     check(tr.playerVisible)
-    checkEqual(tr.graceEnds(), nil, "no grace while visible")
+    checkEqual(tr.graceEnds(at: t0), nil, "no grace while visible")
     check(tr.isWatching(at: t0.addingTimeInterval(86_400)), "visible stays watching forever")
 
     tr.playerClosed(at: t0)
@@ -238,10 +238,10 @@ private func trackerCases() {
     check(tr.isWatching(at: t0.addingTimeInterval(119.9)), "119.9 s still watching")
     check(!tr.isWatching(at: t0.addingTimeInterval(120)), "120 s released")
     check(!tr.isWatching(at: t0.addingTimeInterval(500)))
-    checkEqual(tr.graceEnds(), t0.addingTimeInterval(120))
+    checkEqual(tr.graceEnds(at: t0.addingTimeInterval(500)), t0.addingTimeInterval(120))
 
     tr.playerOpened()   // re-open during grace cancels it
-    checkEqual(tr.graceEnds(), nil)
+    checkEqual(tr.graceEnds(at: t0.addingTimeInterval(1000)), nil)
     check(tr.isWatching(at: t0.addingTimeInterval(1000)))
 
     // A boolean, not a counter: opened twice then closed once is closed.
@@ -256,4 +256,19 @@ private func trackerCases() {
     g.playerOpened(); g.playerClosed(at: t0)
     check(g.isWatching(at: t0.addingTimeInterval(9.5)))
     check(!g.isWatching(at: t0.addingTimeInterval(10)))
+
+    // GL-3: a clock stepped back past the close time must not revive the grace.
+    suite("WatchingTracker: a negative elapsed time (clock set back) counts as expired")
+    var c = WatchingTracker()
+    c.playerOpened(); c.playerClosed(at: t0)
+    check(c.isWatching(at: t0.addingTimeInterval(60)), "inside the grace")
+    check(!c.isWatching(at: t0.addingTimeInterval(500)), "grace over")
+    check(!c.isWatching(at: t0.addingTimeInterval(500 - 3600)), "set back 1 h from after the grace: not watching")
+    check(!c.isWatching(at: t0.addingTimeInterval(500 - 12 * 3600)), "set back 12 h: not watching")
+    check(!c.isWatching(at: t0.addingTimeInterval(-1)), "one second before the close")
+    check(c.isWatching(at: t0), "the close instant itself is still inside the grace")
+    checkEqual(c.graceEnds(at: t0.addingTimeInterval(500 - 3600)), nil, "no grace end is reported for a set-back clock")
+    checkEqual(c.graceEnds(at: t0.addingTimeInterval(60)), t0.addingTimeInterval(120))
+    c.playerOpened()
+    check(c.isWatching(at: t0.addingTimeInterval(-86_400)), "a visible player is watching whatever the clock says")
 }

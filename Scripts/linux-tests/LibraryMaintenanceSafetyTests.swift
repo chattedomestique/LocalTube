@@ -468,4 +468,115 @@ func runLibraryMaintenanceSafetyTests() async {
         check(state.maintenance.hasDeferredWork, "the 120 s grace still counts as watching")
         await state.library.flushPersistence()
     }
+
+    // ===== DS-1 / LM-6: two videos of one channel that share the 8-char uuid8 =============
+    // uuid8 is only 32 bits. The download engine already passes the video's id; the two
+    // maintenance sites (deleteFiles, verify's heal by glob) must too.
+    let collideA = UUID(uuidString: "DEADBEEF-1111-4111-8111-111111111111")!
+    let collideB = UUID(uuidString: "DEADBEEF-2222-4222-8222-222222222222")!
+    check(OutputNaming.uuid8(of: collideA) == OutputNaming.uuid8(of: collideB), "the fixture really collides")
+
+    suite("LM-6: deleting video A leaves video B's files alone when both share a uuid8")
+    do {
+        let dir = lmsTempDir("lm6del")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let libRoot = dir.appendingPathComponent("library").path
+        try? FileManager.default.createDirectory(atPath: libRoot, withIntermediateDirectories: true)
+        let ch = Channel(displayName: "C", type: .source, youtubeChannelId: "UCaaaaaaaaaaaaaaaaaaaaaa", folderName: "c")
+        let vd = ch.videosPath(rootFolder: libRoot)
+        let fileA = vd + "/aaaaaaaaaaa-DEADBEEF.mp4"
+        let partA = vd + "/aaaaaaaaaaa-DEADBEEF.mp4.part"
+        let slugA = vd + "/an-old-title-DEADBEEF.mp4"                // old scheme: lower-case slug, still A's (ambiguous)
+        let fileB = vd + "/BbBbBbBbBbB-DEADBEEF.mp4"
+        let partB = vd + "/BbBbBbBbBbB-DEADBEEF.mp4.part"
+        let fragB = vd + "/CcCcCcCcCcC-DEADBEEF.f137.mp4"
+        let underscoreB = vd + "/dd_dd_dd_dd-DEADBEEF.mp4"            // '_' in the id: also certainly another video's
+        for p in [fileA, partA, slugA, fileB, partB, fragB, underscoreB] { lmsWrite(p, 70_000) }
+        let vA = Video(id: collideA, channelId: ch.id, youtubeVideoId: "aaaaaaaaaaa", title: "A",
+                       localFilePath: fileA, downloadState: .ready, downloadProgress: 1)
+        await LibraryMaintenanceService.deleteFiles(for: vA, channel: ch, rootFolder: libRoot, knownRoots: [libRoot])
+        check(!lmsExists(fileA), "A's own file is deleted")
+        check(!lmsExists(partA), "A's own .part is deleted")
+        check(!lmsExists(slugA), "an old-scheme name (lower-case slug) is still matched for A")
+        check(lmsExists(fileB), "B's final file survives deletion of A")
+        check(lmsExists(partB), "B's .part survives deletion of A")
+        check(lmsExists(fragB), "another id's fragment survives")
+        check(lmsExists(underscoreB), "an id with '_' is recognised as another video's")
+
+        // And deleting B afterwards removes B's files (the id check does not protect forever).
+        let vB = Video(id: collideB, channelId: ch.id, youtubeVideoId: "BbBbBbBbBbB", title: "B",
+                       localFilePath: fileB, downloadState: .ready, downloadProgress: 1)
+        await LibraryMaintenanceService.deleteFiles(for: vB, channel: ch, rootFolder: libRoot, knownRoots: [libRoot])
+        check(!lmsExists(fileB) && !lmsExists(partB), "B's files go with B")
+    }
+
+    suite("LM-6: verify() heals A by glob but never onto a file that belongs to B")
+    do {
+        let (state, dir, libRoot, _, defaults, suiteName) = await fixture()
+        defer { defaults.removePersistentDomain(forName: suiteName); try? FileManager.default.removeItem(at: dir) }
+        let ch = Channel(displayName: "C", type: .source, youtubeChannelId: "UCaaaaaaaaaaaaaaaaaaaaaa", folderName: "c")
+        state.addChannel(ch)
+        let vd = ch.videosPath(rootFolder: libRoot)
+        try? FileManager.default.createDirectory(atPath: vd, withIntermediateDirectories: true)
+        let fileA = vd + "/aaaaaaaaaaa-DEADBEEF.mp4"                 // A's file is gone
+        let fileB = vd + "/BbBbBbBbBbB-DEADBEEF.mp4"                 // B's file, same uuid8
+        lmsWrite(fileB, 80_000)
+        state.addVideo(Video(id: collideA, channelId: ch.id, youtubeVideoId: "aaaaaaaaaaa", title: "A",
+                             localFilePath: fileA, downloadState: .ready, downloadProgress: 1))
+        state.addVideo(Video(id: collideB, channelId: ch.id, youtubeVideoId: "BbBbBbBbBbB", title: "B",
+                             localFilePath: fileB, downloadState: .ready, downloadProgress: 1))
+        let scan = await state.maintenance.verify(requeueMissing: true)
+        let a = state.videoById(collideA)
+        check(a?.localFilePath != fileB && a?.localFilePath != LibraryPaths.normalize(fileB), "A must not be pointed at B's file: \(a?.localFilePath ?? "nil")")
+        checkEqual(scan.healedPaths, 0, "nothing was healed")
+        checkEqual(scan.missingFiles, 1, "A is missing")
+        checkEqual(scan.requeued, 1, "and is queued for a fresh download instead of playing B's video")
+        checkEqual(a?.downloadState, .queued)
+        checkEqual(state.videoById(collideB)?.localFilePath ?? "", fileB, "B keeps its own file")
+        checkEqual(state.videoById(collideB)?.downloadState, .ready)
+        check(lmsExists(fileB), "and the file is still there")
+        state.downloadService.suspendAll(reason: "test")
+        await state.library.flushPersistence()
+    }
+
+    suite("LM-6: a file another video of the channel already points at is never adopted by heal (ids that look alike)")
+    do {
+        // Both ids are all lower-case, so the foreign-id rule cannot tell B's file from an old
+        // title slug: only 'B already references it' protects it.
+        let (state, dir, libRoot, _, defaults, suiteName) = await fixture()
+        defer { defaults.removePersistentDomain(forName: suiteName); try? FileManager.default.removeItem(at: dir) }
+        let ch = Channel(displayName: "C", type: .source, youtubeChannelId: "UCaaaaaaaaaaaaaaaaaaaaaa", folderName: "c")
+        state.addChannel(ch)
+        let vd = ch.videosPath(rootFolder: libRoot)
+        try? FileManager.default.createDirectory(atPath: vd, withIntermediateDirectories: true)
+        let fileA = vd + "/aaaaaaaaaaa-DEADBEEF.mp4"                 // gone
+        let fileB = vd + "/bbbbbbbbbbb-DEADBEEF.mp4"
+        lmsWrite(fileB, 80_000)
+        state.addVideo(Video(id: collideA, channelId: ch.id, youtubeVideoId: "aaaaaaaaaaa", title: "A",
+                             localFilePath: fileA, downloadState: .ready, downloadProgress: 1))
+        // B is downloading: its reserved path is that very file, so it is not even 'ready'.
+        state.addVideo(Video(id: collideB, channelId: ch.id, youtubeVideoId: "bbbbbbbbbbb", title: "B",
+                             localFilePath: fileB, downloadState: .queued))
+        let scan = await state.maintenance.verify(requeueMissing: true)
+        let a = state.videoById(collideA)
+        check(a?.localFilePath != fileB && a?.localFilePath != LibraryPaths.normalize(fileB), "A not healed onto B's referenced file")
+        checkEqual(scan.healedPaths, 0)
+        checkEqual(a?.downloadState, .queued, "A is re-queued")
+
+        // Control: with nobody else pointing at a renamed file, the heal still works (same uuid8, old name).
+        let renamed = vd + "/a-renamed-title-DEADBEEF.mp4"
+        lmsWrite(renamed, 70_000)
+        // B is gone (row and file), A is 'ready' again at a stale path.
+        state.library.removeVideo(id: collideB)
+        try? FileManager.default.removeItem(atPath: fileB)
+        var again = state.videoById(collideA)!
+        again.downloadState = .ready
+        again.localFilePath = fileA
+        state.updateVideo(again)
+        let scan2 = await state.maintenance.verify(requeueMissing: true)
+        checkEqual(scan2.healedPaths, 1, "heal by glob still works for a file nobody else owns")
+        checkEqual(state.videoById(collideA)?.localFilePath ?? "", LibraryPaths.normalize(renamed))
+        state.downloadService.suspendAll(reason: "test")
+        await state.library.flushPersistence()
+    }
 }

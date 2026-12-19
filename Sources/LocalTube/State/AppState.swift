@@ -162,7 +162,17 @@ final class AppState {
     /// Why an automatic sync was postponed because a video was being watched;
     /// replayed by `resumeDeferredWork()` (AC-1, PL-07).
     private(set) var deferredAutoSyncReason: String?
+    /// How recent a sync the replay leaves alone (see `AutoCheckPolicy.shouldList`);
+    /// the broadest of the postponed requests. nil while nothing is postponed.
+    @ObservationIgnored private var deferredAutoSyncSkip: TimeInterval?
     @ObservationIgnored private var autoSyncRunning = false
+    /// True while a sweep runs (tests wait on it).
+    var isAutoSyncRunning: Bool { autoSyncRunning }
+    /// The running sweep's freshness rule (see `AutoCheckPolicy.shouldList`).
+    @ObservationIgnored private var currentSweepSkip: TimeInterval?
+    /// A broader request (window edge, manual check) that arrived mid-sweep:
+    /// it runs once the current sweep is done instead of being dropped.
+    @ObservationIgnored private var broaderSweepRequest: (reason: String, skip: TimeInterval)?
     /// What the most recent sync did (log / diagnostics / tests).
     private(set) var lastSyncPlanSummary: String?
 
@@ -203,6 +213,13 @@ final class AppState {
     // Test seams: the real implementations spawn yt-dlp.
     @ObservationIgnored var channelListFetcher: (@Sendable (_ youtubeChannelId: String, _ limit: Int?, _ timeout: TimeInterval) async throws -> [ChannelSyncEntry])?
     @ObservationIgnored var bannerFetcher: (@Sendable (_ youtubeChannelId: String, _ folderName: String, _ root: String) async -> String?)?
+    // Same seams, but they also see the launch check the real helpers get
+    // (`launchLatch.mayLaunch`), so a test can play the helper that is stopped
+    // right before it would spawn (PS-1).
+    @ObservationIgnored var gatedChannelListFetcher: (@Sendable (_ youtubeChannelId: String, _ limit: Int?, _ timeout: TimeInterval, _ shouldLaunch: @Sendable () -> Bool) async throws -> [ChannelSyncEntry])?
+    @ObservationIgnored var gatedBannerFetcher: (@Sendable (_ youtubeChannelId: String, _ folderName: String, _ root: String, _ shouldLaunch: @Sendable () -> Bool) async throws -> String?)?
+    /// Test seam for the post-wake network settle sleep (the fake clock moves instead).
+    @ObservationIgnored var settleSleeper: (@Sendable (_ seconds: TimeInterval) async -> Void)?
     @ObservationIgnored private var cachedVolumeName: (root: String, name: String)?
 
     // MARK: - Services (held here for lifecycle)
@@ -219,6 +236,21 @@ final class AppState {
     @ObservationIgnored var onGateVerdictChanged: (@MainActor (_ old: DownloadGateState, _ new: DownloadGateState) -> Void)?
     var downloadService = DownloadService()
     let maintenance = LibraryMaintenanceService()
+
+    /// Thread-safe mirror of "a video is being watched" for the class-B helper
+    /// spawns (channel listing, banner, thumbnail frames): handed to
+    /// `ShellRunner` as `shouldLaunch`, which is read on the spawning thread
+    /// right before `exec`, where the gate cannot be asked. Closed BEFORE the
+    /// engine kills anything when the player appears, so a helper is either
+    /// refused or already registered and killed; it can no longer slip in
+    /// between "nobody is watching" and "spawned" (PS-1).
+    let launchLatch = P1aLaunchGuard()
+
+    /// Re-reads the gate into the latch. Cheap; called from every path that
+    /// can change the watching verdict.
+    func refreshLaunchLatch() {
+        launchLatch.setBlocked(downloadGate.isWatching)
+    }
 
     // MARK: - External hooks (set by WebWindowController)
 
@@ -257,6 +289,8 @@ final class AppState {
         // else → suspend (synchronously, before the caller's next statement).
         downloadGate.onStateChange = { [weak self] old, new in
             guard let self else { return }
+            // Before anything is killed: helpers about to spawn must see it (PS-1).
+            self.refreshLaunchLatch()
             self.downloadService.gateStateDidChange(from: old, to: new)
             // Watching just ended (player closed and the grace is over):
             // replay what was postponed (sync, thumbnails).
@@ -268,6 +302,7 @@ final class AppState {
         // The player opened but the verdict did not change (the published one
         // lagged): kill anything running all the same (SC-11).
         downloadGate.onPlayerAppeared = { [weak self] in
+            self?.refreshLaunchLatch()
             self?.downloadService.gateStateDidChange(from: .pausedWatching, to: .pausedWatching)
         }
         downloadGate.onHeartbeat = { [weak self] in self?.gateHeartbeat() }
@@ -663,11 +698,11 @@ final class AppState {
             // yt-dlp was stopped on purpose (the player opened): not a sync
             // failure. No error on the channel, no toast; the sweep is replayed
             // when watching ends.
-            deferredAutoSyncReason = deferredAutoSyncReason ?? "sync of \(channel.displayName) was interrupted"
+            deferAutoSync(reason: "sync of \(channel.displayName) was interrupted", skip: replaySkip(), overwrite: false)
             AppLogger.info("syncChannel: \(channel.displayName) interrupted — will be replayed")
             return
         } catch is CancellationError {
-            deferredAutoSyncReason = deferredAutoSyncReason ?? "sync of \(channel.displayName) was interrupted"
+            deferAutoSync(reason: "sync of \(channel.displayName) was interrupted", skip: replaySkip(), overwrite: false)
             AppLogger.info("syncChannel: \(channel.displayName) cancelled — will be replayed")
             return
         } catch {
@@ -734,14 +769,25 @@ final class AppState {
                 AppLogger.info("Sync \(channel.displayName): banner skipped while watching")
             } else {
                 let bannerPath: String?
-                if let fetch = bannerFetcher {
-                    bannerPath = await fetch(ytId, fresh.sanitizedFolderName, rootFolder)
-                } else {
-                    bannerPath = await ChannelBannerService.fetchAndDownload(
-                        youtubeChannelId: ytId,
-                        sanitizedFolderName: fresh.sanitizedFolderName,
-                        rootFolder: rootFolder
-                    )
+                let mayLaunch = launchLatch.mayLaunch
+                do {
+                    if let fetch = bannerFetcher {
+                        bannerPath = await fetch(ytId, fresh.sanitizedFolderName, rootFolder)
+                    } else if let fetch = gatedBannerFetcher {
+                        bannerPath = try await fetch(ytId, fresh.sanitizedFolderName, rootFolder, mayLaunch)
+                    } else {
+                        bannerPath = try await ChannelBannerService.fetchBanner(
+                            youtubeChannelId: ytId,
+                            sanitizedFolderName: fresh.sanitizedFolderName,
+                            rootFolder: rootFolder,
+                            shouldLaunch: mayLaunch
+                        )
+                    }
+                } catch {
+                    // Stopped on purpose (the player opened): nothing is recorded,
+                    // the next sync retries (the channel still has no banner).
+                    AppLogger.info("Sync \(channel.displayName): banner interrupted while watching")
+                    return
                 }
                 if let bannerPath, let i = channels.firstIndex(where: { $0.id == channel.id }) {
                     channels[i].bannerPath = bannerPath
@@ -765,11 +811,18 @@ final class AppState {
     }
 
     /// One yt-dlp listing (or the test seam's answer).
+    /// The helper is handed the launch latch (`shouldLaunch`): it is refused at
+    /// the last moment when the player has appeared since the caller looked (PS-1).
     private func fetchListing(youtubeChannelId: String, limit: Int?, timeout: TimeInterval) async throws -> [ChannelSyncEntry] {
         if let fetch = channelListFetcher {
             return try await fetch(youtubeChannelId, limit, timeout)
         }
-        return try await ChannelSyncService.fetchVideoList(youtubeChannelId: youtubeChannelId, limit: limit, timeout: timeout)
+        let mayLaunch = launchLatch.mayLaunch
+        if let fetch = gatedChannelListFetcher {
+            return try await fetch(youtubeChannelId, limit, timeout, mayLaunch)
+        }
+        return try await ChannelSyncService.fetchVideoList(
+            youtubeChannelId: youtubeChannelId, limit: limit, timeout: timeout, shouldLaunch: mayLaunch)
     }
 
     /// Re-queues a channel's videos whose file is missing on disk and, via the
@@ -845,64 +898,111 @@ final class AppState {
         return LibraryMaintenanceService.shouldHoldRequeue(missing: missing, ready: stored.count)
     }
 
-    /// Checks every source channel for newly uploaded videos, one at a time
-    /// so we never spawn a burst of yt-dlp processes. Each `syncChannel` adds
-    /// just the new videos, enqueues their downloads, and posts
-    /// `.channelSyncStateChanged` so the UI keeps up. Driven at launch and when
-    /// the download window opens; `reason` labels the log.
+    /// Checks the source channels for newly uploaded videos, one at a time so we
+    /// never spawn a burst of yt-dlp processes. Each `syncChannel` adds just the
+    /// new videos, enqueues their downloads, and posts `.channelSyncStateChanged`
+    /// so the UI keeps up. Driven at launch, when the download window opens, by
+    /// the staleness catch-up and by the parent's "check now"; `reason` labels
+    /// the log.
+    ///
+    /// Which channels are listed (GL-1): the window edge and the manual check
+    /// list every channel (`skipSyncedWithin` 0); every other sweep (launch,
+    /// reconnect, replay, catch-up) skips channels synced less than
+    /// `AutoCheckPolicy.recentlySyncedSkip` ago, so one dead channel that keeps
+    /// being retried does not re-list the healthy ones.
     ///
     /// NEVER runs while a video is being watched (AC-1): it records why it was
     /// postponed and `resumeDeferredWork()` replays it when watching ends. The
     /// check is repeated between channels, so a video started mid-sweep stops
     /// the sweep after the channel in flight.
-    func autoSyncSourceChannels(reason: String) async {
+    func autoSyncSourceChannels(reason: String, skipSyncedWithin: TimeInterval? = nil) async {
+        var request: (reason: String, skip: TimeInterval)? =
+            (reason, skipSyncedWithin ?? AutoCheckPolicy.defaultSkip(forReason: reason))
+        while let current = request {
+            request = nil
+            // Only the call that ran the sweep owns what arrived meanwhile.
+            guard await runAutoSyncSweep(reason: current.reason, skip: current.skip) else { return }
+            // A broader request that arrived while the sweep ran (the window
+            // edge during a launch sweep) is not dropped.
+            request = broaderSweepRequest
+            broaderSweepRequest = nil
+        }
+    }
+
+    /// Returns true when this call ran the sweep (it may have been interrupted).
+    private func runAutoSyncSweep(reason: String, skip: TimeInterval) async -> Bool {
         guard libraryIsHealthy else {
             AppLogger.info("Auto-sync (\(reason)) skipped: the library did not load completely")
-            return
+            return false
         }
         guard libraryFolderAvailable else {
             AppLogger.info("Auto-sync (\(reason)) skipped: library folder unavailable")
-            return
+            return false
         }
         if downloadGate.isWatching {
-            deferredAutoSyncReason = deferredAutoSyncReason ?? reason
+            deferAutoSync(reason: reason, skip: skip, overwrite: false)
             AppLogger.info("Auto-sync (\(reason)) deferred: a video is being watched")
-            return
+            return false
         }
         guard !autoSyncRunning else {
-            AppLogger.info("Auto-sync (\(reason)) skipped: a sweep is already running")
-            return
+            if let running = currentSweepSkip, skip < running {
+                let broader = min(skip, broaderSweepRequest?.skip ?? skip)
+                broaderSweepRequest = (reason, broader)
+                AppLogger.info("Auto-sync (\(reason)) will run after the sweep in progress")
+            } else {
+                AppLogger.info("Auto-sync (\(reason)) skipped: a sweep is already running")
+            }
+            return false
         }
         // Without yt-dlp every listing fails and stamps an error on every
         // channel; the dependency re-check restarts the check once it is back.
         if case .missing(let tools) = downloadGate.inputs.dependencies, tools.contains("yt-dlp") {
             AppLogger.info("Auto-sync (\(reason)) skipped: yt-dlp is missing")
-            return
+            return false
         }
         let sources = autoSyncSources
         guard !sources.isEmpty else {
             AppLogger.info("Auto-sync (\(reason)): no source channels")
-            return
+            return false
         }
         autoSyncRunning = true
         lastAutoSweepAt = downloadGate.now
+        currentSweepSkip = skip
         defer {
             autoSyncRunning = false
+            currentSweepSkip = nil
             queueMayHaveChanged()
         }
         deferredAutoSyncReason = nil
-        AppLogger.info("Auto-sync (\(reason)): checking \(sources.count) source channel(s) for new uploads")
+        deferredAutoSyncSkip = nil
+        AppLogger.info("Auto-sync (\(reason)): checking \(sources.count) source channel(s) for new uploads\(skip > 0 ? " (skipping those synced in the last \(Int(skip / 3600)) h)" : "")")
         for channel in sources {
             if downloadGate.isWatching {
-                deferredAutoSyncReason = reason
+                deferAutoSync(reason: reason, skip: replaySkip(), overwrite: true)
                 AppLogger.info("Auto-sync (\(reason)) interrupted: a video is being watched")
-                return
+                return true
             }
-            // The channel may have been removed or changed since the snapshot.
-            guard let latest = channelById(channel.id) else { continue }
+            // The channel may have been removed or changed since the snapshot;
+            // one synced recently enough is left alone (GL-1).
+            guard let latest = channelById(channel.id),
+                  AutoCheckPolicy.shouldList(lastSyncedAt: latest.lastSyncedAt, now: downloadGate.now,
+                                             skipSyncedWithin: skip) else { continue }
             await syncChannel(latest)
         }
+        return true
     }
+
+    /// Postpones a sweep until watching ends. The broadest request wins (the
+    /// smallest skip); `overwrite` replaces the label (an interrupted sweep
+    /// names itself), otherwise the first label is kept.
+    private func deferAutoSync(reason: String, skip: TimeInterval, overwrite: Bool) {
+        deferredAutoSyncReason = overwrite ? reason : (deferredAutoSyncReason ?? reason)
+        deferredAutoSyncSkip = min(deferredAutoSyncSkip ?? skip, skip)
+    }
+
+    /// The freshness rule a replay of the running sweep keeps: the sweep's own.
+    /// Outside a sweep (a single channel's manual sync) everything is due.
+    private func replaySkip() -> TimeInterval { currentSweepSkip ?? 0 }
 
     /// Replays work that was postponed while a video was being watched: the
     /// auto-sync sweep, a library verify and thumbnail regeneration. Call it
@@ -911,15 +1011,18 @@ final class AppState {
     /// still watching, is harmless (it does nothing).
     func resumeDeferredWork() {
         guard !downloadGate.isWatching else { return }
+        refreshLaunchLatch()
         maintenance.resumeDeferredWork()
         if verifyDeferred {
             verifyDeferred = false
             onDeferredVerifyReady?()
         }
         if let reason = deferredAutoSyncReason {
+            let skip = deferredAutoSyncSkip ?? AutoCheckPolicy.recentlySyncedSkip
             deferredAutoSyncReason = nil
+            deferredAutoSyncSkip = nil
             Task { [weak self] in
-                await self?.autoSyncSourceChannels(reason: "after playback — \(reason)")
+                await self?.autoSyncSourceChannels(reason: "after playback — \(reason)", skipSyncedWithin: skip)
             }
         }
     }
@@ -955,8 +1058,33 @@ final class AppState {
             return
         }
         await requeueDueFailures()
-        await autoSyncSourceChannels(reason: "download window opened")
+        // A wake at 23:30 opens the window with the network not back yet: wait
+        // out the rest of the settle, or the night's check fails on every
+        // channel and the retry comes 30 minutes later (GL-2).
+        guard await waitForWakeSettle() else { return }
+        // The window edge lists every channel (the catch-up and the launch
+        // sweep may skip the recently synced ones).
+        await autoSyncSourceChannels(reason: "download window opened", skipSyncedWithin: 0)
         queueMayHaveChanged()
+    }
+
+    /// Sleeps what is left of `wakeSettleSeconds` after the last wake. False
+    /// when the sleeping task was cancelled. A clock set back counts as settled.
+    private func waitForWakeSettle() async -> Bool {
+        guard let wake = lastWakeAt, wakeSettleSeconds > 0 else { return true }
+        let remaining = wakeSettleSeconds - downloadGate.now.timeIntervalSince(wake)
+        guard remaining > 0, remaining <= wakeSettleSeconds else { return true }
+        return await settleSleep(remaining)
+    }
+
+    /// The network settle sleep (cancellable). False when cancelled.
+    private func settleSleep(_ seconds: TimeInterval) async -> Bool {
+        if let sleeper = settleSleeper {
+            await sleeper(seconds)
+        } else {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        return !Task.isCancelled
     }
 
     /// Re-queues every failed video whose retry is due (any channel kind). The
@@ -970,8 +1098,9 @@ final class AppState {
     }
 
     /// True when the catch-up may start a sweep now: library ready, nobody
-    /// watching, some source channel older than 20 h (or never synced) and the
-    /// throttle open. Clears the failure streak when nothing is stale.
+    /// watching, some source channel older than `AutoCheckPolicy.staleAfter`
+    /// (or never synced) and the throttle open. Clears the failure streak when
+    /// nothing is stale.
     func staleCheckDue(now: Date) -> Bool {
         guard libraryIsHealthy, libraryFolderAvailable, !autoSyncRunning, !downloadGate.isWatching else { return false }
         if case .missing(let tools) = downloadGate.inputs.dependencies, tools.contains("yt-dlp") { return false }
@@ -994,7 +1123,9 @@ final class AppState {
         staleAttemptStreak += 1
         lastAutoSweepAt = now
         AppLogger.info("Auto-check is overdue (\(reason)) — running the catch-up sweep")
-        await autoSyncSourceChannels(reason: "catch-up (\(reason))")
+        // Only the channels that are themselves overdue: the healthy ones were
+        // checked at the window edge and one dead channel must not re-list them.
+        await autoSyncSourceChannels(reason: "catch-up (\(reason))", skipSyncedWithin: AutoCheckPolicy.staleAfter)
         return true
     }
 
@@ -1007,9 +1138,7 @@ final class AppState {
             guard let self else { return }
             await self.requeueDueFailures()
             await self.recheckDependenciesIfMissing()
-            if self.wakeSettleSeconds > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(self.wakeSettleSeconds * 1_000_000_000))
-            }
+            if self.wakeSettleSeconds > 0 { _ = await self.settleSleep(self.wakeSettleSeconds) }
             await self.autoCheckIfStale(reason: "wake")
         }
     }
@@ -1019,9 +1148,7 @@ final class AppState {
     func calendarDayDidChange() {
         Task { [weak self] in
             guard let self else { return }
-            if self.wakeSettleSeconds > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(self.wakeSettleSeconds * 1_000_000_000))
-            }
+            if self.wakeSettleSeconds > 0 { _ = await self.settleSleep(self.wakeSettleSeconds) }
             await self.autoCheckIfStale(reason: "calendar day change")
         }
     }
@@ -1032,8 +1159,17 @@ final class AppState {
     /// minutes while the gate is open and something failed) and the re-check of
     /// missing tools (every 10 minutes while the gate says "dependencies").
     func gateHeartbeat() {
+        // The launch latch follows the clock too: a grace that just ended opens it.
+        refreshLaunchLatch()
         guard libraryIsHealthy else { return }
         let now = downloadGate.now
+
+        // Work postponed while watching that no gate change replayed (a helper
+        // refused by the latch a moment before the grace ended): do it now.
+        if !downloadGate.isWatching, !autoSyncRunning,
+           deferredAutoSyncReason != nil || maintenance.hasDeferredWork {
+            resumeDeferredWork()
+        }
 
         // Not right after a wake: the network is not back yet (the wake path
         // schedules its own check).

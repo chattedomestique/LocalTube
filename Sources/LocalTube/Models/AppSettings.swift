@@ -8,9 +8,11 @@ import Foundation
 // Opus in an mp4 can play silent. So: the first branches ask for exactly that,
 // the middle branches keep AV1/VP9 out while ANY other codec exists (and fall
 // back to H.264 even above the height cap before they would pick AV1/VP9), and
-// the last two branches are unconstrained, so a download can never fail purely
-// for format reasons. The validator does not judge codecs (a false reject
-// loses a video); the selector is the whole policy (CG-5).
+// the last two branches are unconstrained, so for every codec pair YouTube
+// actually serves a download does not fail for format reasons (a codec pair
+// mp4 cannot hold, such as VP8 + Vorbis, would still fail the remux). The
+// validator does not judge codecs (a false reject loses a video); the
+// selector is the whole policy (CG-5).
 enum DownloadQuality: String, CaseIterable, Codable, Sendable {
     case best
     case p1080 = "1080p"
@@ -29,8 +31,11 @@ enum DownloadQuality: String, CaseIterable, Codable, Sendable {
         case .p360:  return Self.preferH264(maxHeight: 360)
         case .audio:
             // Audio-only is still muxed into an .mp4 container (AAC in mp4)
-            // so the player + thumbnail pipeline stay unchanged.
-            return "bestaudio[ext=m4a]/bestaudio"
+            // so the player + thumbnail pipeline stay unchanged. The last
+            // branch takes a muxed-only video (no separate audio stream) too:
+            // it remuxes to a valid .mp4 and the audio-mode validator does
+            // not require the absence of a video stream (FS-1).
+            return "bestaudio[ext=m4a]/bestaudio/best"
         }
     }
 
@@ -45,7 +50,7 @@ enum DownloadQuality: String, CaseIterable, Codable, Sendable {
     ///  2. anything but AV1/VP9 up to the cap (video + AAC, then muxed)
     ///  3. H.264 above the cap (AAC first) rather than AV1/VP9
     ///  4. AV1/VP9 within the cap, muxed within the cap
-    ///  5. ANYTHING: the never-fail tail
+    ///  5. ANYTHING: the unconstrained tail
     private static func preferH264(maxHeight h: Int) -> String {
         let cap = "[height<=\(h)]"
         return [

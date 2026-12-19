@@ -189,10 +189,21 @@ enum DownloadFailureClassifier {
     /// Environment failures that are specific to one video's path: a root-
     /// owned leftover, a bad sector, a folder that cannot be created. Retrying
     /// the same video cannot help the others, and the same video must not
-    /// starve them.
+    /// starve them. Python/POSIX wording first, then what Foundation's
+    /// FileManager says for the same problems (the app's own mkdir): "A file
+    /// with the same name already exists.", "You don't have permission to
+    /// save the file ... in the folder ...", `NSCocoaErrorDomain error 512`.
+    /// (Typographic apostrophes are folded before matching.) A genuinely
+    /// systemic text is matched first by `isSystemicEnvironment`, so none of
+    /// these can turn a full disk or a read-only volume into a per-video
+    /// failure.
     private static let pathSpecificEnvironmentSignatures = [
         "input/output error", "[errno 5]", "[errno 13]", "permission denied",
         "unable to open for writing",
+        "[errno 17]", "file exists", "[errno 20]", "not a directory",
+        "already exists", "don't have permission", "couldn't be saved in the folder",
+        "nscocoaerrordomain error 512", "nscocoaerrordomain error 513",
+        "nscocoaerrordomain error 516", "nscocoaerrordomain error 517",
     ]
 
     private static let rateLimitSignatures = [

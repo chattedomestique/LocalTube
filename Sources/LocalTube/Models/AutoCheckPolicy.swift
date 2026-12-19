@@ -10,11 +10,20 @@ import Foundation
 // the next opportunity (wake, day change, gate heartbeat) runs the sweep.
 //
 // The catch-up is throttled so a channel that can never be listed (deleted on
-// YouTube, no network) does not make every 60 s heartbeat spawn yt-dlp.
+// YouTube, no network) does not make every 60 s heartbeat spawn yt-dlp, and a
+// sweep that is not the window edge or a manual check lists only the channels
+// that are due (`shouldList`), so one dead channel is retried alone.
 
 enum AutoCheckPolicy {
-    /// A source channel not synced for this long is stale.
-    static let staleAfter: TimeInterval = 20 * 3600
+    /// A source channel not synced for this long is stale. Longer than the 24 h
+    /// cadence of the window edge, so an always-on Mac never goes stale between
+    /// two edges; a Mac that slept through a window is caught up when it wakes.
+    static let staleAfter: TimeInterval = 26 * 3600
+    /// A sweep that is neither the window edge nor a manual check (launch,
+    /// reconnect, replay after playback) skips channels synced more recently.
+    static let recentlySyncedSkip: TimeInterval = 6 * 3600
+    /// The reason label of the parent's "check now" sweep (lists everything).
+    static let manualSweepReason = "manual"
     /// Minimum gap between two sweeps started by the catch-up.
     static let minAttemptInterval: TimeInterval = 30 * 60
     /// The gap doubles for every catch-up sweep that did not clear staleness, up to this.
@@ -64,6 +73,22 @@ enum AutoCheckPolicy {
             guard let last else { return true }
             return now.timeIntervalSince(last) > staleAfter
         }
+    }
+
+    /// Whether a sweep lists a channel last synced at `lastSyncedAt`.
+    /// `skipSyncedWithin` is how recent a sync must be to be left alone (0 =
+    /// list everything: the window edge and the manual check). Never-synced
+    /// channels and a clock set back are always listed.
+    static func shouldList(lastSyncedAt: Date?, now: Date, skipSyncedWithin: TimeInterval) -> Bool {
+        guard skipSyncedWithin > 0, let last = lastSyncedAt else { return true }
+        let elapsed = now.timeIntervalSince(last)
+        return elapsed < 0 || elapsed >= skipSyncedWithin
+    }
+
+    /// Default for a sweep whose caller did not say: the manual check lists
+    /// everything, every other reason skips what was just synced.
+    static func defaultSkip(forReason reason: String) -> TimeInterval {
+        reason == manualSweepReason ? 0 : recentlySyncedSkip
     }
 
     /// Gap required since the last sweep before the catch-up may start another,

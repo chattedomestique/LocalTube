@@ -789,6 +789,7 @@ func runDownloadServiceFlowTests() async {
         await dsfSleep(0.4)
         checkEqual(f.starts.count, 1, "nothing restarts after the quit hold")
         checkEqual(f.errorEvents, 0)
+        check(!f.appState.launchLatch.mayLaunch(), "no sync/banner/thumbnail helper may launch while quitting")
         await f.teardown()
     }
 
